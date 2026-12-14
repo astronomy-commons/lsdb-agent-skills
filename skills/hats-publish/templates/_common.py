@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -70,6 +71,17 @@ class Config(dict):
     @property
     def catalog_path(self) -> Path:
         return self.collection_path / self["names"]["catalog"]
+
+    @property
+    def mirror_relpath(self) -> str:
+        """Where the mirror copy lives under HATS_PUBLISH_MIRROR_ROOT and under HATS_PUBLISH_MIRROR_URL (the stable
+        path, without a version suffix): [hosting].mirror_path, else <survey>/<collection>. publish_mirror.sh and
+        make_site_entry.py both use it, so the page names the path the copy is really at."""
+        rel = str(self["hosting"].get("mirror_path") or f"{self.run['survey']}/{self['names']['collection']}").strip("/")
+        parts = rel.split("/")
+        if not rel or any(p in ("", ".", "..") for p in parts) or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", p) for p in parts):
+            raise SystemExit(f"[hosting].mirror_path must be a relative path of plain names: {rel!r}")
+        return rel
 
 
 def load_config(path: str | Path = "catalog.toml") -> Config:
@@ -354,6 +366,57 @@ def validate_properties(cfg: Config) -> list[str]:
     return problems
 
 
+def epoch_years(word: str | None) -> float | None:
+    """The year of an epoch word such as ``J2016.0`` (also ``B1950`` or a bare number); None when empty or not an epoch."""
+    m = re.fullmatch(r"[JB]?(\d+(?:\.\d+)?)", (word or "").strip())
+    return float(m.group(1)) if m else None
+
+
+def covering_time_range(first: float, last: float, decimals: int = 3) -> tuple[float, float]:
+    """t_min and t_max that cover the observations from ``first`` to ``last`` (MJD): t_min is rounded down and t_max
+    up. Rounding to nearest, or writing the end date as a whole MJD, can put t_max before the last observation."""
+    scale = 10 ** decimals
+    return math.floor(first * scale) / scale, math.ceil(last * scale) / scale
+
+
+def time_range_from_statistics(table: str | Path, columns: list[str]) -> tuple[float, float, int, int] | None:
+    """Smallest and largest value of ``columns`` in a HATS table, from the Parquet row-group statistics
+    (dataset/_metadata when present, else the footer of every data file; no data pages are read).
+
+    Nested columns are named ``frame.subcol``. Returns (min, max, row groups with statistics, row groups without),
+    or None when none of the columns is in the files. Raises ValueError for a column that is not numeric."""
+    import pyarrow.parquet as pq
+
+    table = Path(table)
+    wanted = {tuple(c.split(".")) for c in columns}
+    combined = table / "dataset" / "_metadata"
+    if combined.exists():
+        footers = [combined]
+    else:
+        footers = [f for p in data_files(table) for f in ([p] if p.is_file() else sorted(p.glob("*.parquet")))]
+    lo, hi, with_stats, without, found = math.inf, -math.inf, 0, 0, False
+    for footer in footers:
+        md = pq.read_metadata(footer)
+        if md.num_row_groups == 0:
+            continue
+        first = md.row_group(0)
+        idx = [i for i in range(first.num_columns)
+               if tuple(s for s in first.column(i).path_in_schema.split(".") if s not in ("list", "element", "item")) in wanted]
+        found = found or bool(idx)
+        for r in range(md.num_row_groups):
+            rg = md.row_group(r)
+            for i in idx:
+                st = rg.column(i).statistics
+                if st is None or not st.has_min_max:
+                    without += 1
+                    continue
+                if isinstance(st.min, bool) or not isinstance(st.min, (int, float)):
+                    raise ValueError(f"column {rg.column(i).path_in_schema} is {st.physical_type}/{type(st.min).__name__}, "
+                                     "not a number")
+                lo, hi, with_stats = min(lo, st.min), max(hi, st.max), with_stats + 1
+    return (lo, hi, with_stats, without) if found else None
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # files
 # ----------------------------------------------------------------------------------------------------------------
@@ -391,8 +454,43 @@ def write_properties(path: str | Path, props: dict) -> None:
     path.write_text("\n".join(out) + "\n")
 
 
+# The only keys hats 0.5.1 to 0.10.4 (lsdb < 0.11) accept in collection.properties; any other key stops those readers
+# with "Unexpected extra property". hats 0.11.0 removed the check, so a build on a current hats writes the catalog keys
+# (hats_frame, hats_cols_default, ...) there without an error: hats-import copies addl_hats_properties to the
+# collection as well as to its tables.
+COLLECTION_KEYS = frozenset({
+    "obs_collection", "hats_primary_table_url", "all_margins", "default_margin", "all_indexes", "default_index",
+    "addendum_did", "bib_reference", "bib_reference_url", "creator_did", "data_ucd", "hats_builder",
+    "hats_coordinate_epoch", "hats_copyright", "hats_creation_date", "hats_creator", "hats_estsize",
+    "hats_progenitor_url", "hats_release_date", "hats_service_url", "hats_status", "hats_version",
+    "moc_sky_fraction", "obs_ack", "obs_copyright", "obs_copyright_url", "obs_description", "obs_regime",
+    "obs_title", "prov_progenitor", "publisher_id", "t_max", "t_min",
+})
+
+
+def foreign_collection_keys(collection: str | Path) -> list[str]:
+    """Keys in collection.properties that readers before hats 0.11 reject (empty when the file is absent)."""
+    path = Path(collection) / "collection.properties"
+    return sorted(set(read_properties(path)) - COLLECTION_KEYS) if path.exists() else []
+
+
+def strip_catalog_keys(collection: str | Path) -> list[str]:
+    """Remove from collection.properties the keys readers before hats 0.11 reject; return the removed names.
+
+    Every other line is kept byte for byte. The tables' own property files are not touched: they keep these keys,
+    and that is where hats and lsdb read them."""
+    foreign = set(foreign_collection_keys(collection))
+    if foreign:
+        path = Path(collection) / "collection.properties"
+        kept = [l for l in path.read_text().splitlines(keepends=True)
+                if l.startswith("#") or "=" not in l or l.split("=", 1)[0] not in foreign]
+        path.write_text("".join(kept))
+    return sorted(foreign)
+
+
 def both_property_files(table_path: str | Path) -> list[Path]:
-    """hats writes `hats.properties` and `properties`; edits must go to both."""
+    """`hats.properties` is the property file. hats < 0.12 also wrote a legacy copy named `properties` (hats >= 0.12
+    neither writes nor reads it); when a build still has one, an edit must go to both so that they do not drift."""
     table_path = Path(table_path)
     return [p for p in (table_path / "hats.properties", table_path / "properties") if p.exists()]
 
@@ -648,6 +746,40 @@ def _system_memory() -> int:
         return int(MEMORY_LIMIT)
     except Exception:  # noqa: BLE001 - dask missing or changed: fall back to the physical memory
         return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+
+
+def verify_mode(collection: str | Path, catalog_name: str) -> tuple[int, str]:
+    """(sample_rows, reason) for the value-level notebook: 0 = compare every row, else the sample size.
+
+    Full mode holds the source frame, the HATS frame and their aligned copies in one kernel. Measured peak: about 100
+    bytes per cell (rows x columns; 5.6 M rows x 123 columns peaked at 66 GB). Full mode needs all of: rows <=
+    HATS_PUBLISH_VERIFY_FULL_MAX_ROWS (20 M), data files <= HATS_PUBLISH_VERIFY_FULL_MAX_GB (8 GB; list columns
+    weigh kilobytes per row), and rows x columns x HATS_PUBLISH_VERIFY_BYTES_PER_CELL (100) <= half the memory the
+    step may use (HATS_PUBLISH_VERIFY_MEM_GB, else the cap HATS_PUBLISH_MAX_MEM_GB, else the job's or the machine's
+    memory, cgroup-aware). Any size that cannot be read gives sample mode."""
+    full_max = int(float(os.environ.get("HATS_PUBLISH_VERIFY_FULL_MAX_ROWS") or 20_000_000))
+    full_max_gb = float(os.environ.get("HATS_PUBLISH_VERIFY_FULL_MAX_GB") or 8)
+    sample = int(float(os.environ.get("HATS_PUBLISH_VERIFY_SAMPLE_ROWS") or 500_000))
+    per_cell = float(os.environ.get("HATS_PUBLISH_VERIFY_BYTES_PER_CELL") or 100)
+    mem_gb = env_cap("HATS_PUBLISH_VERIFY_MEM_GB", memory=True) or env_cap("HATS_PUBLISH_MAX_MEM_GB", memory=True) \
+        or _system_memory() / 1e9
+    main = Path(collection) / catalog_name
+    try:
+        props = read_properties(main / "hats.properties")
+        rows = int(props["hats_nrows"])
+        import pyarrow.parquet as pq
+
+        cols = len(pq.read_schema(main / "dataset" / "_common_metadata").names)
+        data_gb = sum(f.stat().st_size for f in (main / "dataset").rglob("*.parquet")) / 1e9
+    except Exception as exc:  # noqa: BLE001 - unknown size: never full mode
+        return sample, f"size unknown ({type(exc).__name__}): sample mode, {sample:,} source rows"
+    need_gb = rows * cols * per_cell / 1e9
+    size = (f"{rows:,} rows x {cols} columns, {data_gb:.1f} GB of data files, about {need_gb:.0f} GB in memory for a "
+            f"full comparison ({per_cell:g} B/cell) of {mem_gb:.0f} GB available")
+    if rows <= full_max and data_gb <= full_max_gb and need_gb <= mem_gb / 2:
+        return 0, f"{size}: every row compared"
+    return sample, (f"{size}; limits {full_max:,} rows, {full_max_gb:g} GB, half the memory: sample mode, {sample:,} "
+                    f"source rows (--sample-rows 0 forces a full comparison)")
 
 
 def dask_resources(cfg: Config, cpus: int | None = None) -> dict:

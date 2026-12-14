@@ -45,8 +45,11 @@ reported as WARN "check skipped: <reason>".
 | `sampled-all-null-columns` | WARN | columns null in every sampled row (null-typed columns are marked); often a dropped or mis-mapped source column. |
 | `sampled-sorted` | WARN | `_healpix_29` decreases within a partition (written by lsdb without sorting). |
 | `sampled-coordinates` | FAIL | non-finite or out-of-range ra/dec, or the recomputed `_healpix_29` differs from the stored one for more than 0.01 % of rows (float32 coordinates fail this). |
-| `properties-files-identical` | FAIL | `hats.properties` and `properties` differ; the message lists the drifting keys. |
+| `properties-present` | FAIL | `hats.properties` is missing (a table with only the legacy `properties` file fails too). |
+| `properties-files-identical` | FAIL | a legacy `properties` copy (hats < 0.12) exists and differs from `hats.properties`; the message lists the drifting keys. Not run when there is no copy. |
 | `margins-present`, `indexes-present` | FAIL | fewer margins or index tables than `[margins]` and `[index]` configure. |
+| `coordinate-epoch` | FAIL / WARN | with `[columns].epoch` set: the column holds one value and `hats_coordinate_epoch` is missing or different, or it holds several values and the property is set (row-group statistics; FAIL). With `[source.positions_from]` and no epoch column: the property differs from the one of the reference catalog, or the reference has none (FAIL). Otherwise: the property is set and the table has a column named like an epoch that is not in `[columns].epoch` (WARN). |
+| `time-coverage` | FAIL / WARN | with `[columns].time` set: `t_min`/`t_max` are missing or do not cover the smallest and largest value of those columns (row-group statistics, plus `[columns].time_mjd_offset`); the message gives the values to set (FAIL). Without time columns: `t_min` or `t_max` is a whole MJD, which is a date at 00:00 (WARN). |
 
 `vocabulary:obs_regime` accepts a space-separated list ("Infrared Optical") as long as every word is in the vocabulary.
 
@@ -72,7 +75,7 @@ small import route so the comparison is against exactly what was imported:
 | rows | source rows = `hats_nrows` = `_metadata` = computed; id sets identical (multiset on spatial index when ids are not unique) |
 | values | every column exact after aligning on id: integers and strings equal, floats bit-equal with NaN matching NaN; strings compared after stripping FITS padding; list columns by length and element; struct (nested, struct-of-lists) columns field by field, a row counting as one mismatch when any of its fields differs (lsdb reads a null list inside a non-null nested row as an empty list, so such a source row shows as a mismatch) |
 | spatial index | recomputed from the position columns named in the properties and equal to the stored column; every row inside its partition pixel |
-| margin | row count, membership (every margin row exists in the main partition that owns it), values equal to the main rows, rows outside their own pixel, completeness: every pair within the threshold found by a brute-force all-pairs search is also found by the lsdb self-crossmatch (the margin may contain more rows, never fewer), and pairs that cross a partition boundary are found only with the margin |
+| margin | row count, membership (every margin row exists in the main partition that owns it), values equal to the main rows, rows outside their own pixel, completeness: every pair within the threshold found by a brute-force search around rows near partition borders is also found by the lsdb self-crossmatch (the margin may contain more rows, never fewer), and pairs that cross a partition boundary are found only with the margin |
 | metadata | partition list consistent (files, `partition_info.csv`, pixel tree); per-partition statistics equal the data; order-8 skymap counts equal the histogram of source positions; the MOC contains every source |
 | defaults | opening without a column list yields `hats_cols_default` |
 | copies | data and metadata files checksum-identical between the build and the hosted copy; property files compared apart from the per-copy keys (`hats_status`, `hats_service_url`, `hats_primary_table_url`); the public URL serves the same properties and the same cone-search result |
@@ -81,10 +84,15 @@ small import route so the comparison is against exactly what was imported:
 Every check ends PASS, FAIL or SKIP. SKIP carries a reason (nothing to compare: fewer than 50 brute-force pairs,
 no recorded checksums, no matching statistics) and never counts as a pass; a FAIL stops the run.
 
-Above `[verify].all_pairs_max_rows` the all-pairs margin test runs on a random sample and reports it. In sample mode the
-brute-force pairs are sample × sample and the lsdb side crossmatches the sampled rows against the whole sampled
-partitions with their margin, with a neighbour cap of at least 64 (rechecked when reached): a cap taken from the
-sparse sample would truncate pairs in the denser full partitions and report false misses.
+The margin completeness test compares a bounded number of pairs, `[verify].all_pairs_budget` (20 M by default), because
+the cost follows the number of pairs within the margin radius and not the number of rows: a catalog of repeated visits
+has hundreds to thousands of rows within 10 arcsec of each row. The left side is a random subset of the source rows near
+a partition border (chosen from positions and the partition list, never from the margin), or of all rows when none is
+near a border; the notebook prints the measured rows per radius and the subset size. Pairs are held as integer arrays.
+The neighbour cap of the lsdb crossmatch is the measured maximum plus one; in sample mode, where the whole partitions
+are denser than the rows read, it starts 1.5 times above the scaled maximum and is raised when a left row reaches it.
+The notebook writes `verify_<catalog>.progress.log` (cell start and end, kernel memory): a kernel killed for memory
+leaves no executed notebook, and `run_verify.sh` prints the last lines of that log.
 Regions built from different inputs (north/south halves, survey fields with different bands or companion files)
 are where an import goes wrong, and a random sample over the whole sky can miss a few hundred bad partitions: run
 the sampled notebook once per region (a copy of `catalog.toml` whose `[source].files` lists that region's
@@ -122,8 +130,12 @@ changed types, row or value differences).
 - Steps that hold data in one Python process (the notebook, the comparison) need a bounded memory plan: sample mode
   reads only the partitions that hold the sampled rows; on a shared node run `memwatch.sh <GB> <pidfile>` next to the
   step so a runaway process is killed before it harms other users.
-  Sample mode is requested with `run_verify.sh --sample-rows N` (the job script does this above 20 M catalog rows or 8 GB of data files;
-  the builder applies the same default on its own, and `--sample-rows 0` forces the full comparison). `run_verify.sh`
+  Sample mode is requested with `run_verify.sh --sample-rows N`. Without the flag the builder (and the job script)
+  applies `_common.verify_mode`: every row only when the catalog has at most 20 M rows, at most 8 GB of data files,
+  and rows × columns × 100 bytes fits in half the memory the step may use (a full comparison peaks at about 100
+  bytes per cell: 5.6 M rows × 123 columns reached 66 GB); `--sample-rows 0` forces the full comparison. The sample
+  is spread over the input: `--sample-files k` (default 16) files chosen evenly across the sorted file list, about
+  N / k rows from the start of each, so the check touches many partitions instead of the first few. `run_verify.sh`
   always rebuilds the notebook from its arguments, so flags given to a separate `build_verify_notebook.py` call are lost.
   For FITS sources the sampled loader reads row ranges with `fitsio` when it is installed (`pip install fitsio`);
   astropy reads a whole binary table into memory even when memory-mapped, so without fitsio a sampled run of a

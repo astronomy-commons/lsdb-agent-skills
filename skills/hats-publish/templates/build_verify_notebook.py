@@ -20,7 +20,6 @@ comparison, point [source].files at a subset or use --sample-rows to verify a sa
 from __future__ import annotations
 
 import argparse
-import re
 import os
 import sys
 from pathlib import Path
@@ -28,10 +27,11 @@ from pathlib import Path
 import nbformat as nbf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import check_versions, load_config  # noqa: E402
+from _common import check_versions, load_config, verify_mode  # noqa: E402
 
 
-def build(cfg, collection: str, staging: str, public_url: str, templates_dir: str, sample_rows: int, config_path: str):
+def build(cfg, collection: str, staging: str, public_url: str, templates_dir: str, sample_rows: int, config_path: str, progress_log: str = "",
+          sample_files: int = 16):
     cells = []
     md = lambda s: cells.append(nbf.v4.new_markdown_cell(s))  # noqa: E731
     code = lambda s: cells.append(nbf.v4.new_code_cell(s))  # noqa: E731
@@ -54,7 +54,9 @@ COLLECTION = {collection!r}
 STAGING = {staging!r}          # another copy of the collection to hash against, or ""
 PUBLIC_URL = {public_url!r}    # the served URL to open and compare, or ""
 TEMPLATES_DIR = {templates_dir!r}
-SAMPLE_ROWS = {sample_rows}      # 0 = all source rows''')
+PROGRESS_LOG = {progress_log!r}   # one line per cell start and end with the kernel's memory; survives a killed kernel
+SAMPLE_ROWS = {sample_rows}      # 0 = all source rows
+SAMPLE_FILES = {sample_files}     # sampled runs: the rows come from this many input files spread over the sorted list''')
 
     code('''import tqdm.auto, tqdm.std
 tqdm.auto.tqdm = tqdm.std.tqdm   # text progress bars survive a headless nbconvert run; must precede `import lsdb`
@@ -80,16 +82,16 @@ cfg = load_config(CONFIG_PATH)
 COLL = Path(COLLECTION)
 P_COLL = read_properties(COLL / "collection.properties")
 MAIN = COLL / P_COLL["hats_primary_table_url"]
-P_MAIN = read_properties(MAIN / "properties") if (MAIN / "properties").exists() else read_properties(MAIN / "hats.properties")
+P_MAIN = read_properties(MAIN / "hats.properties")
 MARGIN_NAME = P_COLL.get("default_margin", "")
-P_MARGIN = read_properties(COLL / MARGIN_NAME / "properties") if MARGIN_NAME else {}
+P_MARGIN = read_properties(COLL / MARGIN_NAME / "hats.properties") if MARGIN_NAME else {}
 RA, DEC = P_MAIN["hats_col_ra"], P_MAIN["hats_col_dec"]
 HCOL = P_MAIN.get("hats_col_healpix", "_healpix_29")
 HORDER = int(P_MAIN.get("hats_col_healpix_order", 29))
 ID_COLS = cfg["columns"].get("id") or []
 ID_COLS = ID_COLS if isinstance(ID_COLS, list) else [ID_COLS]
 MARGIN_ARCSEC = float(P_MARGIN.get("hats_margin_threshold", cfg["margins"].get("default_arcsec", 10)))
-ALL_PAIRS_MAX = int(cfg["verify"].get("all_pairs_max_rows", 20_000_000))
+ALL_PAIRS_BUDGET = int(cfg["verify"].get("all_pairs_budget", 20_000_000))   # pairs compared by the margin completeness test
 
 RESULTS = {}   # check -> ("PASS" | "FAIL" | "SKIP", detail)
 def record(name, ok, detail=""):
@@ -104,12 +106,34 @@ def _track_errors(result):
     if result.error_in_exec is not None:
         CELL_ERRORS.append(f"{type(result.error_in_exec).__name__}: {str(result.error_in_exec)[:200]}")
 get_ipython().events.register("post_run_cell", _track_errors)
+def _rss_gb():
+    try:
+        with open("/proc/self/status") as fh:
+            return next(int(ln.split()[1]) for ln in fh if ln.startswith("VmRSS:")) / 2**20
+    except (OSError, StopIteration):
+        return float("nan")
+def mark(text):
+    """One line in the progress log: time, resident memory of the kernel, text. A kernel killed for memory leaves no
+    executed notebook, so this file is the only record of how far the run came and how much memory it held."""
+    if PROGRESS_LOG:
+        with open(PROGRESS_LOG, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} rss={_rss_gb():.1f}GB {text}\\n")
+_CODE_CELL = [2]   # this cell is the second code cell
+def _cell_start(info):
+    _CODE_CELL[0] += 1
+    first = next((ln.strip() for ln in (info.raw_cell or "").splitlines() if ln.strip()), "")
+    mark(f"start code cell {_CODE_CELL[0]}: {first[:90]}")
+def _cell_end(result):
+    mark(f"end code cell {_CODE_CELL[0]}" + (" (raised)" if result.error_in_exec is not None else ""))
+get_ipython().events.register("pre_run_cell", _cell_start); get_ipython().events.register("post_run_cell", _cell_end)
 MIN_BRUTE_PAIRS = 50   # fewer brute-force pairs than this cannot show that the margin is complete
 print("lsdb", lsdb.__version__, "| hats", hats.__version__, "| catalog", P_MAIN.get("obs_collection"), "| margin", MARGIN_NAME or None)''')
 
     md("## 1. Provenance")
     code('''t0 = time.time()
-df, schema_expect, meta = load_source(cfg, max_rows=SAMPLE_ROWS or None)
+df, schema_expect, meta = load_source(cfg, max_rows=SAMPLE_ROWS or None, sample_files=SAMPLE_FILES)
+if meta.get("sample_files"):
+    print(f"sampled run: {len(df):,} rows from {len(meta['sample_files'])} of {len(meta['files'])} input files")
 print(f"source: {meta['rows']:,} rows x {df.shape[1]} columns from {len(meta['files'])} file(s) in {time.time()-t0:.0f}s")
 print("values changed by stripping blank padding:", {k: v for k, v in meta["strip_changed"].items() if v})
 if meta["dropped"] or meta["renamed"] or meta["cast"]:
@@ -203,7 +227,9 @@ def in_keys(values, keys):
 
 def make_key(frame):
     """One key column for a composite [columns].id (values joined with '|'); single ids are used as they are."""
-    parts = [frame[c].astype(str) for c in ID_COLS]
+    # nulls spelled out: astype(str) keeps pd.NA in Arrow-backed columns and NA + "|" is NA, so one null key part
+    # would erase the whole key and make a unique composite id look repeated
+    parts = [frame[c].astype(object).where(frame[c].notna(), "<null>").astype(str) for c in ID_COLS]
     out = parts[0]
     for part in parts[1:]:
         out = out + "|" + part
@@ -255,13 +281,17 @@ if not UNIQUE_ID:
         dup = frame[KEY].duplicated(keep=False).to_numpy()
         frame["_tie"] = ""
         if dup.any():
-            frame.loc[dup, "_tie"] = frame.loc[dup, tie_cols].astype(str).agg("|".join, axis=1).to_numpy()
+            tie = frame.loc[dup, tie_cols].astype(object)
+            frame.loc[dup, "_tie"] = tie.where(tie.notna(), "<null>").astype(str).agg("|".join, axis=1).to_numpy()
     print(f"non-unique key: {int(df['_tie'].ne('').sum()):,} source rows share a key with another row; ordered by a canonical tie key")
     sort_cols = sort_cols + ["_tie"]
 df = df.sort_values(sort_cols, kind="stable").reset_index(drop=True)
 hats_df = hats_df.sort_values(sort_cols, kind="stable").reset_index(drop=True)
 if UNIQUE_ID:   # re-capture the keys in the sorted order (they were taken before sorting)
     src_key = df[KEY].to_numpy(); hats_key = hats_df[KEY].to_numpy(dtype=src_key.dtype)
+SRC_INDEX = pd.Index(src_key) if UNIQUE_ID else None   # key -> row number in the sorted source frame
+if UNIQUE_ID:
+    SRC_INDEX.get_indexer(src_key[:1])   # build the hash table once, here, before any threaded use
 assert len(df) == len(hats_df), f"row count differs after alignment: {len(df)} vs {len(hats_df)}"
 
 def _arrow_of(series):
@@ -376,6 +406,14 @@ def bit_equal(a, b):
 
 def compare_column(name, a_series, b_series):
     """a = source (numpy-backed), b = HATS (arrow-backed). n_mismatch == 0 means exact (number of differing rows)."""
+    if type(b_series.dtype).__name__ == "NestedDtype" and not _is_struct(a_series) and hasattr(b_series.array, "list_array"):
+        # list<struct> on disk (e.g. per-row lists of catalog matches): lsdb opens it as a nested column. Compare it in
+        # the list-of-structs layout of the source: lengths, then the elements field by field
+        lb = b_series.array.list_array
+        lb = lb.combine_chunks() if isinstance(lb, pa.ChunkedArray) else lb
+        bad_rows = _list_bad_rows(_list_arrow(a_series), lb)
+        return dict(column=name, source_dtype=str(a_series.dtype), hats_dtype=f"nested (list of struct[{len(lb.type.value_type)} fields])",
+                    n_mismatch=int(bad_rows.sum()), max_abs_diff=0.0, nan_source=0, nan_hats=0, null_hats=int(b_series.isna().sum()))
     if _is_struct(a_series) or _is_struct(b_series):
         # struct column (a nested column stored as struct<field: list<...>>, e.g. nested light curves): field by field,
         # each field compared as its type (lists by length and elements); a row differs when any field differs
@@ -469,6 +507,9 @@ idx_stored = hats_df[HCOL].to_numpy(dtype=np.int64)
 record("5.spatial_index_recomputed_from_source", np.array_equal(idx_expected, idx_stored), f"{int((idx_expected != idx_stored).sum()):,} rows differ")
 
 def tag(part, healpix_pixel):
+    if SAMPLE_ROWS:   # sampled runs tag the sampled rows only, partition by partition: a small sample of a large
+        # catalog touches most partitions, and the tags of all their rows in one frame need more memory than a node has
+        part = part[(SRC_INDEX.get_indexer(keys_of(part)) >= 0) if UNIQUE_ID else np.isin(part.index.to_numpy(dtype=np.int64), idx_stored)]
     out = {"Norder": healpix_pixel.order, "Npix": healpix_pixel.pixel}
     frame = pd.DataFrame(out, index=part.index)
     if UNIQUE_ID:   # an explicit dtype keeps the empty meta frame and the real partitions identical for Dask
@@ -485,7 +526,7 @@ ancestor = h >> (2 * (HORDER - norder))
 record("5.every_row_inside_its_partition_pixel", np.array_equal(ancestor, npix), f"{int((ancestor != npix).sum()):,} rows outside their partition")
 tagged.groupby("Norder").agg(partitions=("Npix", "nunique"), rows=(HCOL, "size"))''')
 
-    md("## 6. Margin cache\nEach margin row must be an exact copy of a main-catalog row and lie outside its own partition pixel. Completeness is one-way containment, as the HATS note requires: every pair within the threshold found by brute force must be found by the lsdb self-crossmatch (the margin MAY hold extra rows).")
+    md("## 6. Margin cache\nEach margin row must be an exact copy of a main-catalog row and lie outside its own partition pixel. Completeness is one-way containment, as the HATS note requires: every pair within the threshold found by brute force must be found by the lsdb self-crossmatch (the margin MAY hold extra rows). The pairs come from a random subset of the source rows near a partition border, sized by `[verify].all_pairs_budget` (20 M pairs by default): only pairs that cross a border test the margin, and a catalog of repeated visits has far too many pairs to list them all.")
     code('''if (not MARGIN_NAME or cat_all.margin is None) and float(cfg["margins"].get("default_arcsec", 10) or 0) == 0:
     skip("6.margin_present", "no margin by configuration ([margins].default_arcsec = 0, for tests only)")
 elif not MARGIN_NAME or cat_all.margin is None:
@@ -495,7 +536,16 @@ else:
     # margin (directly or through its main catalog) drops margin rows, so the sampled partitions are picked by hand
     margin_cat = lsdb.open_catalog(COLL, columns="all").margin
     MARGIN_PIXELS = [p for p in margin_cat.get_healpix_pixels() if SAMPLE_PIXELS is None or p in set(SAMPLE_PIXELS)]
-    _mparts = [margin_cat.get_partition(p.order, p.pixel).compute() for p in MARGIN_PIXELS]
+    # sampled runs keep, of every margin partition, the key and spatial index of all rows (membership test) and the
+    # full rows of the sampled sources only (value tests). The rows are filtered partition by partition: all margin
+    # rows of many partitions in one frame exceed the 2 GiB that one Arrow `string` array can hold.
+    _mparts = []; _mkeys = []; _mh29 = []
+    for _p in MARGIN_PIXELS:
+        _part = margin_cat.get_partition(_p.order, _p.pixel).compute()
+        if SAMPLE_PIXELS is not None:
+            _k = keys_of(_part); _mkeys.append(_k); _mh29.append(_part.index.to_numpy(dtype=np.int64))
+            _part = _part[(SRC_INDEX.get_indexer(_k) >= 0) if UNIQUE_ID else np.isin(_k, df[KEY].to_numpy())]
+        _mparts.append(_part)
     if not _mparts:   # no margin rows in the partitions read: an empty frame with the margin's columns
         _mparts = [pd.DataFrame({c: pd.Series(dtype=t) for c, t in margin_cat.dtypes.items()}, index=pd.Index([], dtype=np.int64, name=HCOL))]
     mdf = unpack_nested(pd.concat(_mparts).reset_index()); del _mparts
@@ -519,22 +569,23 @@ else:
     else:
         # every margin row of the sampled partitions, before any filtering, must be a row of the main catalog: look
         # each one up in the main partition that holds its position, reading only the key columns of those partitions
-        print(f"sampled run: {len(mdf):,} margin rows in the sampled partitions")
-        m_order, m_pixel = partition_of(mdf[HCOL].to_numpy(dtype=np.int64))
-        m_keys = keys_of(mdf)
-        found = np.zeros(len(mdf), dtype=bool)
+        m_keys = np.concatenate(_mkeys) if _mkeys else np.array([], dtype=object)
+        m_h29 = np.concatenate(_mh29) if _mh29 else np.array([], dtype=np.int64)
+        n_margin_all = len(m_keys); del _mkeys, _mh29
+        print(f"sampled run: {n_margin_all:,} margin rows in the sampled partitions, {len(mdf):,} of them rows of sampled sources")
+        m_order, m_pixel = partition_of(m_h29)
+        found = np.zeros(n_margin_all, dtype=bool)
         cat_key_cols = lsdb.open_catalog(COLL, columns=KEY_COLS)
         for o, q in sorted(set(zip(m_order[m_order >= 0].tolist(), m_pixel[m_order >= 0].tolist()))):
             here = (m_order == o) & (m_pixel == q)
             found[here] = in_keys(m_keys[here], keys_of(cat_key_cols.get_partition(o, q).compute().reset_index()))
-        if len(mdf):
+        if n_margin_all:
             record("6.margin_ids_exist_in_main", found.all(),
-                   f"{len(mdf):,} margin rows of {len(SAMPLE_PIXELS)} sampled partitions looked up in their main partitions: "
+                   f"{n_margin_all:,} margin rows of {len(SAMPLE_PIXELS)} sampled partitions looked up in their main partitions: "
                    f"{int((~found).sum())} not found ({int((m_order < 0).sum())} outside every main partition)")
         else:
             skip("6.margin_ids_exist_in_main", f"the {len(SAMPLE_PIXELS)} sampled partitions have no margin rows")
-        # the value comparisons below use the source sample: keep the margin rows of sampled sources only
-        mdf = mdf[in_keys(keys_of(mdf), src_key) if UNIQUE_ID else np.isin(keys_of(mdf), df[KEY].to_numpy())].reset_index(drop=True)
+        # the value comparisons below use the source sample: mdf holds the margin rows of sampled sources only (kept above)
     if UNIQUE_ID:
         m_sorted = mdf.sort_values(KEY, kind="stable").reset_index(drop=True)
         ref = df.set_index(KEY).loc[m_sorted[KEY].to_numpy(dtype=src_key.dtype)].reset_index()
@@ -561,76 +612,128 @@ else:
         skip("6.margin_rows_outside_own_pixel", "the margin partitions read hold no rows")
 
     if UNIQUE_ID:
+        # Completeness, with bounded cost. Only pairs that cross a partition border test the margin, so the left side
+        # is a random subset of the source rows near a border (of all rows when no row is near one), sized so that
+        # about ALL_PAIRS_BUDGET pairs are compared. Pairs are held as integer arrays of source row numbers, never as
+        # Python objects: a catalog of repeated visits has hundreds to thousands of rows within the margin radius of
+        # every row, and the number of pairs, not the number of rows, sets the memory.
+        from scipy.spatial import cKDTree
         n = len(df)
-        # brute force on every row up to all_pairs_max_rows, else on a random subset; a subset (or a sampled run) is
-        # sparser than the partitions it lies in, so the lsdb side then keeps only those rows on the left
-        SUBSAMPLED = bool(SAMPLE_ROWS) or n > ALL_PAIRS_MAX
-        sel = np.arange(n) if n <= ALL_PAIRS_MAX else np.sort(np.random.default_rng(0).choice(n, min(1_000_000, ALL_PAIRS_MAX), replace=False))
-        coords = SkyCoord(ra[sel] * u.deg, dec[sel] * u.deg)
+        assert n < 3_000_000_000, "pair codes (left row * n + right row) need n * n below 2**63"
         t0 = time.time()
-        i1, i2, sep, _ = search_around_sky(coords, coords, MARGIN_ARCSEC * u.arcsec)
-        keep = i1 != i2
-        keys = src_key[sel]
-        pairs_brute = set(zip(keys[i1[keep]].tolist(), keys[i2[keep]].tolist()))
-        max_nb = int(np.bincount(i1[keep]).max()) if keep.any() else 0
-        print(f"brute force on {len(sel):,} rows: {len(pairs_brute):,} ordered pairs within {MARGIN_ARCSEC:g} arcsec, max neighbours {max_nb}, {time.time()-t0:.0f}s")
-        def side_keys(frame, suffix):
-            \"\"\"Keys of one side of a crossmatch result, built with make_key like every other frame.\"\"\"
+        _ra, _dec = np.deg2rad(ra), np.deg2rad(dec)
+        xyz = np.column_stack([np.cos(_dec) * np.cos(_ra), np.cos(_dec) * np.sin(_ra), np.sin(_dec)])
+        tree = cKDTree(xyz, leafsize=32, compact_nodes=False, balanced_tree=False)
+        mark(f"margin completeness: k-d tree of {n:,} source rows built")
+        # chord of the margin radius, a part in 1e9 shorter than the one lsdb uses: a pair at exactly the radius may
+        # fall on either side by rounding, and the test is one-way (brute force inside lsdb)
+        CHORD = 2 * np.sin(np.deg2rad(MARGIN_ARCSEC / 3600) / 2) * (1 - 1e-9)
+        h_order, h_pixel = partition_of(idx_expected)
+        # rows near a border: one of 8 points at 1.2 x the margin radius around the row lies in another main partition
+        # (1.2 > 1 / cos 22.5 deg, so with 8 directions no row within the radius of a straight border is missed).
+        # The choice uses the source positions and the partition list only, never the margin under test.
+        near = np.zeros(n, dtype=bool)
+        _rho = 1.2 * np.deg2rad(MARGIN_ARCSEC / 3600)
+        for _ang in np.arange(8) * (np.pi / 4):
+            _d2 = np.clip(_dec + _rho * np.sin(_ang), -np.pi / 2, np.pi / 2)
+            _r2 = (_ra + _rho * np.cos(_ang) / np.maximum(np.cos(_dec), 1e-9)) % (2 * np.pi)
+            _o, _q = partition_of(compute_spatial_index(np.rad2deg(_r2), np.rad2deg(_d2), HORDER))
+            near |= (_o >= 0) & ((_o != h_order) | (_q != h_pixel))
+        border = np.flatnonzero(near); del near, _d2, _r2, _o, _q
+        pool, pool_name = (border, "rows near a partition border") if len(border) else (np.arange(n), "rows (none is near a partition border)")
+        rng = np.random.default_rng(0)
+        # measured before anything is enumerated: rows within the radius of a row (itself included), on 2,000 rows
+        _pilot = rng.choice(pool, min(2000, len(pool)), replace=False)
+        per_row = float(np.mean(tree.query_ball_point(xyz[_pilot], CHORD, return_length=True)))
+        # a sampled run holds part of the rows of its partitions; the lsdb side reads the whole partitions
+        DENSER = 1.0
+        if SAMPLE_PIXELS is not None:
+            _want = {(p.order, p.pixel) for p in SAMPLE_PIXELS}; _held = 0
+            if "md_main" in globals():
+                for _i in range(md_main.num_row_groups):
+                    _rg = md_main.row_group(_i); _m = re.search("Norder=([0-9]+)/.*Npix=([0-9]+)", _rg.column(0).file_path)
+                    _held += _rg.num_rows if _m and (int(_m.group(1)), int(_m.group(2))) in _want else 0
+            _held = _held or int(P_MAIN["hats_nrows"]) * len(SAMPLE_PIXELS) / max(len(MAIN_PIX), 1)
+            DENSER = max(1.0, _held / max(n, 1))
+        # one Arrow `string` array holds 2 GiB, and lsdb builds each side of a crossmatch result with one take per
+        # partition pair: keep the widest id string column of the result below 1.5 GiB in total
+        _width = max([int(df[c].iloc[_pilot].astype(str).str.len().max()) for c in ID_COLS if not pd.api.types.is_numeric_dtype(df[c])] or [1])
+        pairs_max = min(ALL_PAIRS_BUDGET, int(1.5 * 2**30 / _width))
+        n_left = int(min(len(pool), 1_000_000, max(200, pairs_max / (per_row * DENSER))))
+        sel = np.sort(rng.choice(pool, n_left, replace=False))
+        print(f"{len(border):,} of {n:,} source rows are near a partition border; about {per_row - 1:,.0f} rows within {MARGIN_ARCSEC:g} arcsec of a row"
+              + (f" among the source rows read, about {DENSER:.1f} x more in the whole partitions" if DENSER > 1 else "")
+              + f"; pair budget {pairs_max:,} -> left side {len(sel):,} {pool_name}")
+        sm = cKDTree(xyz[sel]).sparse_distance_matrix(tree, CHORD, output_type="ndarray")
+        _i = sm["i"].astype(np.int64); a = sel[_i]; b = sm["j"].astype(np.int64); del sm
+        max_rows = int(np.bincount(_i, minlength=len(sel)).max())   # rows within the radius of one left row, itself included
+        codes_brute = np.unique(a[a != b] * n + b[a != b]); del a, b, _i   # one int64 per ordered pair: left row * n + right row
+        mark(f"margin completeness: brute force {len(codes_brute):,} pairs from {len(sel):,} left rows, at most {max_rows:,} rows around one row")
+        print(f"brute force: {len(codes_brute):,} ordered pairs within {MARGIN_ARCSEC:g} arcsec from {len(sel):,} left rows, at most {max_rows - 1:,} neighbours of one row, {time.time()-t0:.0f}s")
+        def side_rows(frame, suffix):
+            \"\"\"Source row numbers of one side of a crossmatch result (-1: not among the source rows read).\"\"\"
             renamed = frame.rename(columns={f"{c}{suffix}": c for c in ID_COLS})
-            return make_key(renamed) if COMPOSITE else renamed[KEY].to_numpy(dtype=src_key.dtype)
+            return SRC_INDEX.get_indexer(make_key(renamed) if COMPOSITE else renamed[KEY].to_numpy(dtype=src_key.dtype)).astype(np.int64)
+        def pair_codes(xm_):
+            \"\"\"Ordered pairs of a crossmatch result as codes, both rows among the source rows read; also the left row numbers.\"\"\"
+            l_ = side_rows(xm_, "_l"); r_ = side_rows(xm_, "_r")
+            ok_ = (l_ >= 0) & (r_ >= 0) & (l_ != r_)
+            return np.unique(l_[ok_] * n + r_[ok_]), l_
         sub = cat_all[KEY_COLS]
         # right side from the unsearched catalog: a pixel-searched catalog carries a margin with rows dropped (see
         # above); the crossmatch still reads only the right partitions that overlap the left side
         right = lsdb.open_catalog(COLL, columns=KEY_COLS) if SAMPLE_PIXELS is not None else sub
-        if SUBSAMPLED:
-            # left side = the brute-force rows only (the brute-force pairs are among them); the right side keeps the
-            # whole partitions and their margin, which are denser than the subset, so the neighbour cap measured on
-            # the subset is not enough: start generous and recompute with a larger cap whenever it is reached
-            _sel_h29 = compute_spatial_index(ra[sel], dec[sel], HORDER)
-            left = sub.map_partitions(lambda part, _h=_sel_h29: part[np.isin(part.index.to_numpy(dtype=np.int64), _h)])
-            n_nb = max(max_nb + 1, 64)
-        else:
-            left, n_nb = sub, max_nb + 1
+        # left side = exactly the chosen rows: by spatial index first (cheap), then by key
+        _sel_h29 = np.unique(idx_expected[sel]); _sel_keys = src_key[sel]
+        def keep_left(part):
+            part = part[np.isin(part.index.to_numpy(dtype=np.int64), _sel_h29)]
+            return part[in_keys(keys_of(part), _sel_keys)] if len(part) else part
+        left = sub.map_partitions(keep_left)
+        # neighbour cap: lsdb allocates left rows x n_neighbors slots, so it is set from the measured maximum, one
+        # spare (the count includes the row itself). Whole partitions of a sampled run are denser than the rows read:
+        # there the cap starts 1.5 x above the scaled maximum and is raised whenever a left row reaches it.
+        n_nb = max_rows + 1 if DENSER == 1.0 else max(64, int(max_rows * DENSER * 1.5) + 1)
         t0 = time.time()
         while True:
+            mark(f"margin completeness: lsdb crossmatch, {len(sel):,} left rows, n_neighbors={n_nb:,}")
             xm = left.crossmatch(right, radius_arcsec=MARGIN_ARCSEC, n_neighbors=n_nb, suffixes=("_l", "_r")).compute()
-            l = side_keys(xm, "_l")
-            cap_reached = bool(len(xm)) and int(pd.Series(l).value_counts().max()) >= n_nb
-            if not (SUBSAMPLED and cap_reached) or n_nb >= 100_000:
+            codes_lsdb, _l = pair_codes(xm)
+            most = int(np.bincount(_l[_l >= 0]).max()) if len(xm) else 0
+            cap_reached = most >= n_nb
+            if not cap_reached or len(sel) * n_nb * 4 * 24 > 64e9:
                 break
-            n_nb *= 8
-            print(f"neighbour cap reached; recomputing with n_neighbors={n_nb}")
-        r = side_keys(xm, "_r")
-        pairs_lsdb = set(zip(l[l != r].tolist(), r[l != r].tolist()))
-        missing_pairs = pairs_brute - pairs_lsdb
-        detail = (f"brute force {len(pairs_brute):,} pairs among {len(sel):,} rows, lsdb {len(pairs_lsdb):,} (n_neighbors {n_nb}); "
-                  f"missing from lsdb {len(missing_pairs)} ({time.time()-t0:.0f}s)")
-        if missing_pairs or len(pairs_brute) >= MIN_BRUTE_PAIRS:
-            record("6.margin_complete_all_pairs_contained", not missing_pairs, detail)
+            n_nb *= 4
+            print(f"neighbour cap reached ({most:,} matches of one left row); recomputing with n_neighbors={n_nb:,}")
+        n_xm = len(xm); del xm, _l
+        missing = codes_brute[~np.isin(codes_brute, codes_lsdb, assume_unique=True)]
+        detail = (f"brute force {len(codes_brute):,} pairs from {len(sel):,} {pool_name}, lsdb {len(codes_lsdb):,} pairs among the source rows read "
+                  f"({n_xm:,} result rows, n_neighbors {n_nb:,}, at most {most:,} matches of one left row"
+                  + (", NEIGHBOUR CAP REACHED" if cap_reached else "") + f"); missing from lsdb {len(missing)} ({time.time()-t0:.0f}s)")
+        if len(missing) or len(codes_brute) >= MIN_BRUTE_PAIRS:
+            record("6.margin_complete_all_pairs_contained", not len(missing), detail)
         else:
             skip("6.margin_complete_all_pairs_contained", f"too few brute-force pairs to test completeness (at least {MIN_BRUTE_PAIRS} needed): {detail}")
-        if missing_pairs:
-            pos = df.set_index(KEY)[[RA, DEC]]
-            for a_, b_ in list(missing_pairs)[:10]:
-                s_ = SkyCoord(*pos.loc[a_].to_numpy() * u.deg).separation(SkyCoord(*pos.loc[b_].to_numpy() * u.deg)).arcsec
-                print(f"  missing pair ({a_}, {b_}): separation {s_:.6f} arcsec")
+        for _c in missing[:10]:
+            a_, b_ = int(_c // n), int(_c % n)
+            s_ = SkyCoord(ra[a_] * u.deg, dec[a_] * u.deg).separation(SkyCoord(ra[b_] * u.deg, dec[b_] * u.deg)).arcsec
+            print(f"  missing pair ({src_key[a_]}, {src_key[b_]}): separation {s_:.6f} arcsec")
         # control: the same crossmatch without the margin; brute-force pairs whose two rows lie in different main
         # partitions can only be found through the margin
+        mark("margin completeness: control crossmatch without the margin")
         bare = lsdb.open_catalog(MAIN, columns=KEY_COLS)
-        xb = left.crossmatch(bare, radius_arcsec=MARGIN_ARCSEC, n_neighbors=n_nb, suffixes=("_l", "_r"), require_right_margin=False).compute()
-        lb = side_keys(xb, "_l"); rb = side_keys(xb, "_r")
-        pairs_control = set(zip(lb[lb != rb].tolist(), rb[lb != rb].tolist()))
-        b_order, b_pixel = partition_of(compute_spatial_index(ra[sel], dec[sel], HORDER))
-        home = dict(zip(keys.tolist(), zip(b_order.tolist(), b_pixel.tolist())))
-        cross = {pr for pr in pairs_brute if home[pr[0]] != home[pr[1]]}
-        via_margin = cross & (pairs_lsdb - pairs_control)
-        print(f"control without margin: {len(pairs_control):,} pairs; {len(pairs_lsdb - pairs_control):,} found only through the margin")
-        if cross:
-            record("6.margin_recovers_boundary_pairs", via_margin == cross,
+        codes_control, _ = pair_codes(left.crossmatch(bare, radius_arcsec=MARGIN_ARCSEC, n_neighbors=n_nb, suffixes=("_l", "_r"), require_right_margin=False).compute())
+        _a, _b = codes_brute // n, codes_brute % n
+        cross = codes_brute[(h_order[_a] != h_order[_b]) | (h_pixel[_a] != h_pixel[_b])]; del _a, _b
+        only_margin = np.setdiff1d(codes_lsdb, codes_control, assume_unique=True)
+        via_margin = np.intersect1d(cross, only_margin, assume_unique=True)
+        print(f"control without margin: {len(codes_control):,} pairs; {len(only_margin):,} found only through the margin")
+        if len(cross):
+            record("6.margin_recovers_boundary_pairs", len(via_margin) == len(cross),
                    f"{len(cross):,} brute-force pairs cross a partition boundary; {len(via_margin):,} of them found by lsdb only with the margin, "
-                   f"{len(cross & pairs_control)} found without it")
+                   f"{int(np.isin(cross, codes_control, assume_unique=True).sum())} found without it")
         else:
-            skip("6.margin_recovers_boundary_pairs", f"no brute-force pair crosses a partition boundary among {len(sel):,} rows")
+            skip("6.margin_recovers_boundary_pairs", f"no brute-force pair crosses a partition boundary among {len(codes_brute):,} pairs from {len(sel):,} {pool_name}")
+        del tree, xyz
     else:
         skip("6.margin_complete_all_pairs_contained", "no unique id column: pairs cannot be keyed")''')
 
@@ -683,9 +786,11 @@ for which, target in (("densest", nonzero[np.argmax(skymap[nonzero])]), ("sparse
 cat_def = lsdb.open_catalog(COLL)
 cat_key_all = lsdb.open_catalog(COLL, columns=KEY_COLS)   # the id columns explicitly: they need not be default columns
 for which, ra0, dec0 in CONE_POINTS:
-    cone = cat_key_all.cone_search(ra=ra0, dec=dec0, radius_arcsec=3600.0).compute()
-    if SAMPLE_ROWS:   # the brute force below sees the sampled rows only: compare lsdb's cone on the same rows
-        cone = cone[in_keys(keys_of(cone), src_key)] if UNIQUE_ID else cone[np.isin(cone.index.to_numpy(dtype=np.int64), _h29)]
+    cone = cat_key_all.cone_search(ra=ra0, dec=dec0, radius_arcsec=3600.0)
+    if SAMPLE_ROWS:   # the brute force below sees the sampled rows only: compare lsdb's cone on the same rows, kept
+        # partition by partition (the whole cone of a dense catalog exceeds what one Arrow `string` array can hold)
+        cone = cone.map_partitions(lambda part: part[(SRC_INDEX.get_indexer(keys_of(part)) >= 0) if UNIQUE_ID else np.isin(part.index.to_numpy(dtype=np.int64), _h29)])
+    cone = cone.compute()
     sep = SkyCoord(ra * u.deg, dec * u.deg).separation(SkyCoord(ra0 * u.deg, dec0 * u.deg)).arcsec
     record(f"7.cone_search_{which}", len(cone) == int((sep <= 3600.0).sum()), f"({ra0:.4f}, {dec0:.4f}) 1 degree: lsdb {len(cone)} vs brute force {int((sep <= 3600.0).sum())}")''')
 
@@ -734,7 +839,7 @@ if STAGING:
            f"in {time.time()-t0:.0f}s; differing or missing on one side: {differ[:10]}")
 if PUBLIC_URL:
     diffs = []
-    for rel in ["collection.properties", f"{MAIN.name}/properties", f"{MAIN.name}/partition_info.csv"] + ([f"{MARGIN_NAME}/properties"] if MARGIN_NAME else []):
+    for rel in ["collection.properties", f"{MAIN.name}/hats.properties", f"{MAIN.name}/partition_info.csv"] + ([f"{MARGIN_NAME}/hats.properties"] if MARGIN_NAME else []):
         try:
             remote = urllib.request.urlopen(f"{PUBLIC_URL}/{rel}", timeout=120).read()
         except Exception as e:
@@ -829,15 +934,6 @@ print("VERDICT: the HATS collection reproduces the source exactly; spatial index
                                                       "language_info": {"name": "python"}})
 
 
-def catalog_rows(collection: Path, catalog_name: str) -> int:
-    """hats_nrows of the main catalog (collection root or bare catalog), 0 when not yet written."""
-    for props in (collection / catalog_name / "hats.properties", collection / "hats.properties"):
-        if props.exists():
-            m = re.search(r"^hats_nrows=(\d+)", props.read_text(), re.M)
-            return int(m.group(1)) if m else 0
-    return 0
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="catalog.toml")
@@ -845,10 +941,13 @@ def main(argv=None) -> int:
     ap.add_argument("--staging", default="", help="another copy of the collection to hash against")
     ap.add_argument("--public-url", default="", help="served URL of the collection to open and compare")
     ap.add_argument("--sample-rows", type=int, default=None,
-                    help="verify only the first N source rows; 0 = every source row. Default: every row when the catalog "
-                         "has at most HATS_PUBLISH_VERIFY_FULL_MAX_ROWS rows (20 000 000), otherwise the first "
-                         "HATS_PUBLISH_VERIFY_SAMPLE_ROWS rows (500 000), so a manual run cannot load a billion-row "
-                         "catalog into one kernel by accident")
+                    help="verify only N source rows, spread over --sample-files input files; 0 = every source row. "
+                         "Default: the rule of _common.verify_mode (rows, data size and rows x columns against the "
+                         "memory available; HATS_PUBLISH_VERIFY_* variables), so a manual run cannot load a "
+                         "billion-row or very wide catalog into one kernel by accident")
+    ap.add_argument("--sample-files", type=int, default=None,
+                    help="sampled runs: take the rows from this many input files chosen evenly across the sorted list "
+                         "(default HATS_PUBLISH_VERIFY_SAMPLE_FILES or 16; 1 = the first rows of the first files)")
     ap.add_argument("--out", help="notebook path (default verify_<catalog>.ipynb in the work dir)")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
@@ -858,18 +957,13 @@ def main(argv=None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     sample_rows = a.sample_rows
     if sample_rows is None:
-        full_max = int(os.environ.get("HATS_PUBLISH_VERIFY_FULL_MAX_ROWS") or 20_000_000)
-        full_max_gb = float(os.environ.get("HATS_PUBLISH_VERIFY_FULL_MAX_GB") or 8)
-        default_sample = int(os.environ.get("HATS_PUBLISH_VERIFY_SAMPLE_ROWS") or 500_000)
-        nrows = catalog_rows(Path(collection), cfg["names"]["catalog"])
-        data_gb = sum(f.stat().st_size for f in (Path(collection) / cfg["names"]["catalog"] / "dataset").rglob("*.parquet")) / 1e9 \
-            if (Path(collection) / cfg["names"]["catalog"] / "dataset").exists() else 0.0
-        sample_rows = 0 if (nrows <= full_max and data_gb <= full_max_gb) else default_sample
-        if sample_rows:
-            print(f"catalog has {nrows:,} rows and {data_gb:.1f} GB of data (limits {full_max:,} rows, {full_max_gb:g} GB): sample mode on the first {sample_rows:,} source rows; "
-                  f"pass --sample-rows 0 to compare every row")
+        sample_rows, reason = verify_mode(collection, cfg["names"]["catalog"])
+        print(f"value-level notebook: {reason}")
+    sample_files = a.sample_files if a.sample_files is not None else int(os.environ.get("HATS_PUBLISH_VERIFY_SAMPLE_FILES") or 16)
+    progress = out.resolve().with_suffix(".progress.log")
+    progress.write_text("")   # a fresh log for every build of the notebook
     nb = build(cfg, collection, a.staging, a.public_url, str(Path(__file__).resolve().parent), sample_rows,
-               str(Path(a.config).resolve()))
+               str(Path(a.config).resolve()), progress_log=str(progress), sample_files=max(1, sample_files))
     nbf.write(nb, out)
     print(f"wrote {out} ({len(nb.cells)} cells)")
     return 0

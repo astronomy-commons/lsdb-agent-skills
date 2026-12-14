@@ -27,6 +27,11 @@ if [ -f "$P/PIN" ] && [ -z "$repin" ]; then
   echo "$P"; exit 0
 fi
 [ -f "$SRC/import_collection.py" ] || { echo "not a templates directory: $SRC" >&2; exit 2; }
+PY=$(command -v python3 || command -v python) || { echo "pin_templates.sh needs python3 (for an atomic rename)" >&2; exit 2; }
+# rename(2) through Python: atomic, and it fails when the target exists (GNU and BSD mv would move the source INTO
+# an existing directory instead; `mv -T` is GNU only)
+rename() { "$PY" -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2" 2>/dev/null; }
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$@"; else shasum -a 256 -- "$@"; fi; }
 
 # copy into a private directory, then rename: two processes pinning at once (job and resubmit loop) cannot mix files
 tmp=$(mktemp -d "$W/.templates.pinned.XXXXXX")
@@ -48,16 +53,16 @@ fi
   echo "dirty=$dirty"
   echo "pinned_at=$(date -u +%FT%TZ)"
 } > "$tmp/PIN"
-(cd "$tmp" && sha256sum -- * > SHA256SUMS)
+(cd "$tmp" && sha256 * > SHA256SUMS)
 chmod -R a-w "$tmp"
 chmod u+w "$tmp"   # the directory itself stays writable for the owner so that --repin can move it
 
 old=""
 if [ -n "$repin" ] && [ -e "$P" ]; then
   old=$P.$(date -u +%Y%m%dT%H%M%SZ)
-  mv -T "$P" "$old"
+  rename "$P" "$old" || { echo "could not move the old pin $P to $old" >&2; exit 2; }
 fi
-if ! mv -T "$tmp" "$P" 2>/dev/null; then
+if [ -e "$P" ] || ! rename "$tmp" "$P"; then
   # another process pinned first: use its copy
   [ -f "$P/PIN" ] || { echo "could not create $P" >&2; exit 2; }
   echo "$P"; exit 0

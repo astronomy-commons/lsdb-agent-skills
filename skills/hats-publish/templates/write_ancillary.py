@@ -13,10 +13,16 @@ For the main catalog of the collection in catalog.toml (or --collection PATH):
                                       "Provenance" section in all four files (source files with sizes and
                                       checksums, download URLs, data model, citation, acknowledgment, writer
                                       settings, library versions)
+For the rest of the collection:
+  * README.md and index.html          for every margin and index table (hats' margin and index templates)
+  * partition_info.png                for every margin table
+  * skymap.png, partition_info.png    in the collection directory: copies of the main catalog's previews
 Thread counts for footer reads follow HATS_PUBLISH_MAX_CPUS (or [dask].max_cpus); when both are unset or empty
 (a dedicated batch node), the SLURM allocation or the CPUs available to this process, at most 32.
 Usage:
     write_ancillary.py [--config catalog.toml] [--collection PATH] [--seed 0] [--skip-thumbnail] [--skip-png] [--skip-docs]
+    write_ancillary.py [--config catalog.toml] [--collection PATH] --extensions-only   # an existing collection: only the
+                                      # margin, index and collection-directory files; the main catalog is not touched
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import argparse
 import html
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -258,6 +265,54 @@ def write_docs(collection_path: Path, catalog_path: Path, cfg, versions: dict) -
         print("README.md / index.html with a Provenance section written for the collection and the catalog")
 
 
+def extension_tables(collection_path: Path, catalog_path: Path) -> list[tuple[Path, str]]:
+    """The other HATS tables of the collection (margins, indexes) with their dataproduct_type."""
+    tables = []
+    for sub in sorted(collection_path.iterdir()):
+        if sub.is_dir() and sub.resolve() != catalog_path.resolve() and (sub / "hats.properties").exists():
+            tables.append((sub, read_properties(sub / "hats.properties").get("dataproduct_type", "")))
+    return tables
+
+
+def write_extension_files(collection_path: Path, catalog_path: Path, cfg, *, png: bool = True, docs: bool = True) -> None:
+    """README.md and index.html for every margin and index table, partition_info.png for every margin, and the main
+    catalog's skymap.png and partition_info.png copied into the collection directory. The [ancillary] switches of the
+    main catalog apply. A file that cannot be written is reported and does not fail the step."""
+    from hats.io import summary_file
+
+    anc = cfg["ancillary"]
+    env_url = os.environ.get("HATS_PUBLISH_WEB_URL")
+    base = f"{env_url}/{cfg['hosting'].get('web_link_name') or cfg['names'].get('public_name') or cfg['names']['collection']}" if env_url else None
+    written, failed = [], []
+    for table, kind in extension_tables(collection_path, catalog_path):
+        if docs:
+            for key, fmt, name in (("readme", "markdown", "README.md"), ("index_html", "html", "index.html")):
+                if not anc.get(key, True):
+                    continue
+                try:
+                    summary_file.write_catalog_summary_file(table, fmt=fmt, uri=f"{base}/{table.name}" if base else None)
+                    written.append(f"{table.name}/{name}")
+                except Exception as exc:  # noqa: BLE001 - same reasons as write_docs
+                    failed.append(f"{table.name}/{name}: {type(exc).__name__}: {exc}")
+        if png and kind == "margin" and anc.get("partition_info_png", True):
+            import matplotlib
+
+            matplotlib.use("Agg")
+            try:   # an empty margin has no partitions to draw
+                summary_file.write_partition_info_png(table)
+                written.append(f"{table.name}/partition_info.png")
+            except Exception as exc:  # noqa: BLE001 - previews are optional
+                failed.append(f"{table.name}/partition_info.png: {type(exc).__name__}: {exc}")
+    if png:
+        for key, name in (("skymap_png", "skymap.png"), ("partition_info_png", "partition_info.png")):
+            if anc.get(key, True) and (catalog_path / name).exists():
+                shutil.copyfile(catalog_path / name, collection_path / name)
+                written.append(name)
+    print(f"margin, index and collection files: {len(written)} written" + (f" ({', '.join(written)})" if written else ""))
+    if failed:
+        print("WARNING: not written: " + "; ".join(failed)[:600])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="catalog.toml")
@@ -266,6 +321,8 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-thumbnail", action="store_true")
     ap.add_argument("--skip-png", action="store_true")
     ap.add_argument("--skip-docs", action="store_true")
+    ap.add_argument("--extensions-only", action="store_true",
+                    help="write only the margin, index and collection-directory files; leave the main catalog as it is")
     ap.add_argument("--no-pypi", action="store_true")
     a = ap.parse_args(argv)
 
@@ -281,12 +338,15 @@ def main(argv=None) -> int:
         raise SystemExit(f"no catalog at {catalog}")
     t0 = time.time()
     runlog(cfg, "start", "ancillary", str(collection))
-    n_thumb = None if a.skip_thumbnail else write_thumbnail(catalog, cfg, a.seed)
-    write_stats(catalog, cfg)
-    if not a.skip_png:
-        write_pngs(catalog, cfg)
-    if not a.skip_docs:
-        write_docs(collection, catalog, cfg, versions)
+    n_thumb = None
+    if not a.extensions_only:
+        n_thumb = None if a.skip_thumbnail else write_thumbnail(catalog, cfg, a.seed)
+        write_stats(catalog, cfg)
+        if not a.skip_png:
+            write_pngs(catalog, cfg)
+        if not a.skip_docs:
+            write_docs(collection, catalog, cfg, versions)
+    write_extension_files(collection, catalog, cfg, png=not a.skip_png, docs=not a.skip_docs)
     runlog(cfg, "end", "ancillary", "done", status="ok", elapsed_s=round(time.time() - t0, 1), thumbnail_rows=n_thumb)
     return 0
 

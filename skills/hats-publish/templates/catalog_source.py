@@ -1,12 +1,17 @@
 """catalog_source.py — load the source catalog the SAME way for the small import route and for the value-level
 verification, so the comparison is against exactly what was imported.
 
-`load_source(cfg, files=None, max_rows=None)` returns:
+`load_source(cfg, files=None, max_rows=None, sample_files=0)` returns:
     df            pandas DataFrame, numpy-backed (Parquet list and struct columns Arrow-backed), with [columns].drop / rename / cast applied and, when
                   [reader].strip_strings is set, leading and trailing blanks stripped from string columns (counts of
                   changed values in meta["strip_changed"])
     schema_expect list of (column, pyarrow.DataType) in order: what the HATS files must store
-    meta          {"rows", "files", "format", "strip_changed", "source_columns", "dropped", "renamed", "cast"}
+    meta          {"rows", "files", "format", "strip_changed", "source_columns", "dropped", "renamed", "cast",
+                   "sample_files"}
+
+With max_rows, the rows are the first rows of the first files; with max_rows and sample_files = k > 0 they are spread
+over the input instead: k files chosen evenly across the sorted file list, about max_rows / k rows from the start of
+each, and further evenly spread files when those hold fewer rows (deterministic, no full scan).
 
 Formats (the same list as import_collection.py): fits (astropy; TFORM/TZERO/TSCAL -> Arrow type map; a fixed-size
 array column holds one native-byte-order 1-D numpy array per row), csv / tsv / indexed_csv (pandas; the
@@ -21,7 +26,7 @@ from the positions. [reader] options do not apply, as on the import. [source].fi
 are used as on the other routes (e.g. the original raw files, for a check against the archive rather than the old copy).
 
 Order of the steps, the same as the import route's reader chain: read (FITS keep-list or skip-list, companions,
-[reader].derive) -> [columns].drop / rename / cast -> [reader].strip_strings -> [reader].conform_schema ->
+[reader].derive) -> [reader].tnull_to_null (FITS, main file) -> [columns].drop / rename / cast -> [reader].strip_strings -> [reader].conform_schema ->
 [reader].drop_rows_without_coordinates (on the renamed coordinate columns).
 """
 from __future__ import annotations
@@ -173,13 +178,69 @@ def _read_fits(p, hdu: int, max_rows: int | None):
         return tbl.to_pandas(), schema
 
 
-def _read_parquet(paths, keep, max_rows):
-    """Parquet files -> (frames, [(column, Arrow type)]), list and struct columns kept Arrow-backed; stops after max_rows."""
+def spread_order(n: int, k: int) -> list[int]:
+    """Indices 0..n-1 in sampling order: k evenly spaced over the list, then the gaps between them halved, and so on."""
+    order, seen, k = [], set(), max(1, k)
+    while len(order) < n:
+        if k >= n:
+            order += [i for i in range(n) if i not in seen]
+            break
+        for j in range(k):
+            i = min(n - 1, int((j + 0.5) * n / k))
+            if i not in seen:
+                seen.add(i)
+                order.append(i)
+        k *= 2
+    return order
+
+
+class _Quota:
+    """How many rows to read from the next file: everything left (first rows of the first files), or, spread over
+    k files, about max_rows / k per file."""
+
+    def __init__(self, max_rows, k):
+        self.max_rows, self.per_file = max_rows, (-(-max_rows // k) if max_rows and k else None)
+
+    def want(self, frames) -> int | None:
+        if not self.max_rows:
+            return None
+        left = max(self.max_rows - sum(len(f) for f in frames), 0)
+        return min(left, self.per_file) if self.per_file else left
+
+
+def _sample_paths(paths, max_rows, sample_files):
+    """The files to read, in order, and the per-file quota (see the module docstring)."""
+    paths = list(paths)
+    if not max_rows or not sample_files or int(sample_files) <= 1 or len(paths) <= 1:
+        return paths, _Quota(max_rows, 0)
+    k = min(int(sample_files), len(paths))
+    return [paths[i] for i in spread_order(len(paths), k)], _Quota(max_rows, k)
+
+
+def _read_parquet(paths, keep, max_rows, quota=None):
+    """Parquet files -> (frames, [(column, Arrow type)]), list and struct columns kept Arrow-backed; stops after
+    max_rows; reads at most quota.want() rows of each file (row-group batches, not the whole file)."""
     import pyarrow.parquet as pq
 
+    quota = quota or _Quota(max_rows, 0)
     frames, schema_expect = [], None
     for p in paths:
-        t = pq.read_table(p, columns=keep)
+        want = quota.want(frames)
+        if want is None:
+            t = pq.read_table(p, columns=keep)
+        else:
+            pf = pq.ParquetFile(p)
+            batches, got = [], 0
+            for b in pf.iter_batches(columns=keep, batch_size=min(max(want, 1), 65536)):
+                batches.append(b)
+                got += b.num_rows
+                if got >= want:
+                    break
+            if batches:
+                t = pa.Table.from_batches(batches).slice(0, want)
+            else:
+                t = pf.schema_arrow.empty_table()
+                t = t.select(keep) if keep is not None else t
         if schema_expect is None:
             schema_expect = [(f.name, f.type) for f in t.schema]
         frame = t.to_pandas()
@@ -198,7 +259,7 @@ def reimport_rows(cfg) -> bool:
     return cfg["run"].get("route") == "reimport" and not (cfg["source"].get("files") or [])
 
 
-def _load_reimport(cfg, files, max_rows):
+def _load_reimport(cfg, files, max_rows, sample_files=0):
     """The reimport route's rows: the import's column list without the spatial index, no [reader] steps."""
     import pyarrow.parquet as pq
     from hats.io.paths import HIVE_COLUMNS
@@ -212,7 +273,9 @@ def _load_reimport(cfg, files, max_rows):
     if names is None:   # no _common_metadata: the first file's columns
         names = [n for n in pq.read_schema(paths[0]).names if n not in HIVE_COLUMNS]
     keep = [n for n in names if n != SPATIAL_INDEX_COLUMN]
-    frames, schema_expect = _read_parquet(paths, keep, max_rows)
+    read, quota = _sample_paths(paths, max_rows, sample_files)
+    frames, schema_expect = _read_parquet(read, keep, max_rows, quota)
+    n_read = len(frames)
     df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0].reset_index(drop=True)
     if max_rows:
         df = df.iloc[:max_rows].copy()
@@ -220,17 +283,19 @@ def _load_reimport(cfg, files, max_rows):
     dropped = [c for c in src if c not in keep]   # Norder/Dir/Npix, [columns].drop and the spatial index
     meta = {"rows": len(df), "files": [str(p) for p in paths], "format": "parquet", "strip_changed": {},
             "source_columns": src, "dropped_no_coords": 0, "nested": None, "conformed": [],
-            "dropped": dropped, "renamed": {}, "cast": {}, "reimport_from": cfg["run"].get("reimport_from")}
+            "dropped": dropped, "renamed": {}, "cast": {}, "reimport_from": cfg["run"].get("reimport_from"),
+            "sample_files": [str(p) for p in read[:n_read]] if max_rows and sample_files else []}
     return df, schema_expect, meta
 
 
-def load_source(cfg, files=None, max_rows: int | None = None):
+def load_source(cfg, files=None, max_rows: int | None = None, sample_files: int = 0):
     if reimport_rows(cfg):
-        return _load_reimport(cfg, files, max_rows)
+        return _load_reimport(cfg, files, max_rows, sample_files)
     fmt = cfg["source"]["format"]
     paths = [Path(f) for f in files] if files else input_files(cfg)
     if fmt in ("indexed_csv", "indexed_parquet"):
         paths = _expand_index_files(paths)
+    read, quota = _sample_paths(paths, max_rows, sample_files)   # the files read, in order; all of them without a sample
     frames, schema_expect = [], None
     nested = None
     selected_out: list = []
@@ -242,14 +307,22 @@ def load_source(cfg, files=None, max_rows: int | None = None):
         if derive:
             dpath, _, dfunc = derive.rpartition(":")
             derive = f"{cfg.path(dpath)}:{dfunc}"
-        for p in paths:
-            want = max(max_rows - sum(len(f) for f in frames), 0) if max_rows else None
+        for p in read:
+            want = quota.want(frames)
             frame, file_schema = _read_fits(p, hdu, want)
+            if want is not None:
+                frame = frame.iloc[:want]
+            if cfg["reader"].get("tnull_to_null"):   # same rule as the import's TnullToNullReader (main file only)
+                from readers import fits_tnull, null_tnull_values
+
+                frame, _ = null_tnull_values(frame, fits_tnull(p, hdu))
             if companions:   # row-parallel companion files: same rows, same order; keys and repeated columns must agree
                 from readers import companion_paths
 
                 for cp in companion_paths(p, companions):
                     cframe, cschema = _read_fits(cp, hdu, want)
+                    if want is not None:
+                        cframe = cframe.iloc[:want]
                     if len(cframe) != len(frame):
                         raise ValueError(f"{cp.name}: {len(cframe)} rows, {p.name}: {len(frame)}")
                     for c in cframe.columns:
@@ -295,14 +368,14 @@ def load_source(cfg, files=None, max_rows: int | None = None):
             kw.update(names=list(cfg["reader"]["column_names"]), header=None)
         type_map = dict(cfg["reader"].get("type_map") or {})
         ecsv_arrays = {}
-        if cfg["reader"].get("ecsv_header") and paths:   # same header-derived types as the import route
+        if cfg["reader"].get("ecsv_header") and read:   # same header-derived types as the import route
             from readers import ecsv_pandas_types, parse_array_strings
 
-            header_types, ecsv_arrays = ecsv_pandas_types(paths[0])
+            header_types, ecsv_arrays = ecsv_pandas_types(read[0])
             type_map = header_types | {c: "str" for c in ecsv_arrays} | type_map
             kw.setdefault("comment", "#")
-        for p in paths:
-            want = max(max_rows - sum(len(f) for f in frames), 0) if max_rows else None
+        for p in read:
+            want = quota.want(frames)
             frame = pd.read_csv(p, dtype=type_map or None, nrows=want, **kw)
             for c, subtype in ecsv_arrays.items():   # array strings -> Arrow-backed list columns
                 if c in frame.columns:
@@ -316,19 +389,21 @@ def load_source(cfg, files=None, max_rows: int | None = None):
     elif fmt == "ecsv":
         from astropy.table import Table
 
-        for p in paths:
+        for p in read:
+            want = quota.want(frames)
             t = Table.read(p, format="ascii.ecsv")
             if schema_expect is None:
                 schema_expect = [(c, _numpy_to_arrow(t[c].dtype)) for c in t.colnames]
-            frames.append(t.to_pandas())
+            frames.append(t.to_pandas() if want is None else t[:want].to_pandas())
             if max_rows and sum(len(f) for f in frames) >= max_rows:
                 break
     elif fmt in ("parquet", "indexed_parquet"):
         keep = list(cfg["reader"].get("column_names") or []) or None   # the import's Parquet keep-list
-        frames, schema_expect = _read_parquet(paths, keep, max_rows)
+        frames, schema_expect = _read_parquet(read, keep, max_rows, quota)
     else:
         raise ValueError(f"unsupported [source].format {fmt!r}")
 
+    n_read = len(frames)   # files read (one frame each)
     df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
     if max_rows:
         df = df.iloc[:max_rows].copy()
@@ -376,7 +451,7 @@ def load_source(cfg, files=None, max_rows: int | None = None):
         df = df[ok].reset_index(drop=True)
     meta = {"rows": len(df), "files": [str(p) for p in paths], "format": fmt, "strip_changed": strip_changed,
             "source_columns": source_columns, "dropped_no_coords": dropped_no_coords, "nested": nested,
-            "conformed": conformed} | info
+            "conformed": conformed, "sample_files": [str(p) for p in read[:n_read]] if max_rows and sample_files else []} | info
     return df, schema_expect, meta
 
 

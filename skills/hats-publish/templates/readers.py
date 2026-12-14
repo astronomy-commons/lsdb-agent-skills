@@ -33,6 +33,11 @@ columns, and a schema file whose columns differ from what the reader produces (t
 that schema: a schema column the reader does not produce is written all-null, a reader column the schema lacks is
 dropped, both silently).
 
+TnullToNullReader (`[reader].tnull_to_null = true`, FITS): hats-import's FitsReader writes the TNULL value of a FITS
+integer column (e.g. 9223372036854775807, 2147483647, 32767) as an ordinary value. With this option every value equal
+to the column's TNULL (plus TZERO) becomes null; the column keeps its integer type. The TNULL map comes from the main
+file's header, so companion files are not covered. The verification loader applies the same rule.
+
 ConformSchemaReader (`[reader].conform_schema`, a Parquet file, any input format) gives every chunk the same schema,
 so inputs that lack some columns (a region without a band) get all-null columns instead of a partition with a shorter
 schema, which hats-import's finishing step rejects. It runs after the column rules, so the target schema uses the
@@ -143,6 +148,84 @@ class StringStripReader(InputReader):
     def provenance_info(self) -> dict:
         info = self.inner.provenance_info() if hasattr(self.inner, "provenance_info") else {}
         return info | {"strip_strings": True}
+
+    def regular_file_exists(self, input_file, **kwargs):
+        return self.inner.regular_file_exists(input_file, **kwargs)
+
+
+INT_TFORMS = {"B", "I", "J", "K"}
+
+
+def fits_tnull(path, hdu: int = 1) -> dict:
+    """{column: null value} for the integer columns of a FITS binary table that declare TNULL (header only).
+    The null value is in physical units (TNULL + TZERO); scaled columns (TSCAL != 1) are left out."""
+    from astropy.io import fits
+
+    h = fits.getheader(path, hdu)
+    out = {}
+    for i in range(1, int(h.get("TFIELDS", 0)) + 1):
+        if f"TNULL{i}" not in h or h.get(f"TFORM{i}", "").strip().lstrip("0123456789")[:1] not in INT_TFORMS:
+            continue
+        if h.get(f"TSCAL{i}", 1) != 1:
+            continue
+        out[h[f"TTYPE{i}"].strip()] = int(h[f"TNULL{i}"]) + int(h.get(f"TZERO{i}", 0))
+    return out
+
+
+def null_tnull_values(chunk, tnull: dict):
+    """Replace the TNULL value of each listed column by null (pandas nullable integer or Arrow null); the integer
+    type is kept. Columns not in the chunk are skipped. Returns (chunk, {column: values nulled})."""
+    counts = {}
+    if isinstance(chunk, pa.Table):
+        for name, v in tnull.items():
+            if name not in chunk.column_names:
+                continue
+            col = chunk[name]
+            mask = pc.fill_null(pc.equal(col, pa.scalar(v, col.type)), False)
+            n = int(pc.sum(mask).as_py() or 0)
+            if n:
+                chunk = chunk.set_column(chunk.column_names.index(name), name,
+                                         pc.if_else(mask, pa.scalar(None, col.type), col))
+            counts[name] = n
+        return chunk, counts
+    import pandas as pd
+
+    for name, v in tnull.items():
+        if name not in chunk.columns:
+            continue
+        s = chunk[name]
+        if pd.api.types.is_extension_array_dtype(s.dtype):   # already nullable: mask the TNULL value only
+            mask = (s == v).fillna(False).to_numpy(dtype=bool)
+            chunk[name] = s.mask(mask)
+        else:
+            vals = s.to_numpy()
+            if vals.dtype.kind not in "iu":
+                continue
+            vals = vals.astype(vals.dtype.newbyteorder("="), copy=False)
+            mask = vals == v
+            chunk[name] = pd.Series(pd.arrays.IntegerArray(vals, mask), index=chunk.index)
+        counts[name] = int(mask.sum())
+    return chunk, counts
+
+
+class TnullToNullReader(InputReader):
+    """Yield the inner FITS reader's chunks with each integer column's TNULL value replaced by null
+    (`[reader].tnull_to_null = true`). The TNULL map is read from the header of each input file."""
+
+    def __init__(self, inner: InputReader, hdu: int = 1):
+        self.inner = inner
+        self.hdu = hdu
+
+    def read(self, input_file, read_columns=None):
+        tnull = fits_tnull(input_file, self.hdu)
+        for chunk in self.inner.read(input_file, read_columns=read_columns):
+            if tnull:
+                chunk, _ = null_tnull_values(chunk, tnull)
+            yield chunk
+
+    def provenance_info(self) -> dict:
+        info = self.inner.provenance_info() if hasattr(self.inner, "provenance_info") else {}
+        return info | {"tnull_to_null": True}
 
     def regular_file_exists(self, input_file, **kwargs):
         return self.inner.regular_file_exists(input_file, **kwargs)

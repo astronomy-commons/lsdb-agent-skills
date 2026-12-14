@@ -27,12 +27,13 @@
 # [run].route = "small" runs import_small.py (lsdb.from_dataframe) instead of import_collection.py (hats-import).
 # HATS_PUBLISH_SKIP_IMPORT=1 runs only the phases after the import (collection already built). A successful import
 # writes import.done in the work directory (resubmit_loop.sh uses it to skip the import on a resubmit).
-# Phases (each appends to the run log): import -> ancillary -> verify_structure -> value-level notebook (full below
-# HATS_PUBLISH_VERIFY_FULL_MAX_ROWS rows, default 20 000 000, AND below HATS_PUBLISH_VERIFY_FULL_MAX_GB GB of data
-# files, default 8; else a HATS_PUBLISH_VERIFY_SAMPLE_ROWS sample, default 500 000; a sample also when the size cannot
-# be read) -> compare_versions when [run].reimport_of is set -> RUNLOG.md and NOTES.md. A verify_structure FAIL skips
+# Phases (each appends to the run log): import -> ancillary -> verify_structure -> value-level notebook (every row
+# only when _common.verify_mode allows it: rows, data-file size, and rows x columns x ~100 B within half the memory;
+# else a HATS_PUBLISH_VERIFY_SAMPLE_ROWS sample, default 500 000, spread over HATS_PUBLISH_VERIFY_SAMPLE_FILES input
+# files; CONFIG.md) -> compare_versions when [run].reimport_of is set -> RUNLOG.md and NOTES.md. A verify_structure FAIL skips
 # the notebook and the comparison; the final run-log status is "fail" when any phase failed. Hosting and registration
-# are interactive phases and are not part of the job.
+# are not part of the job: hosting follows it at once when every phase passed ([hosting].publish_when_verified),
+# registration waits for the user.
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 T="${HATS_PUBLISH_TEMPLATES:-${SLURM_SUBMIT_DIR:-.}}"
@@ -118,24 +119,21 @@ if [ $vs -ne 0 ]; then
   echo "verify_structure failed: the value-level notebook and the comparison are skipped (see verify_structure.log)"
 else
   echo "== value-level notebook"
-  nrows=""; data_gb=""
-  if [ -n "$catalog" ] && [ -f "$catalog/hats.properties" ]; then
-    nrows=$(grep -m1 '^hats_nrows=' "$catalog/hats.properties" | cut -d= -f2 | tr -d ' ')
-  fi
-  if [ -n "$catalog" ] && [ -d "$catalog/dataset" ]; then
-    data_gb=$(find "$catalog/dataset" -name '*.parquet' -printf '%s\n' 2>/dev/null | awk '{s+=$1; n++} END {if (n) printf "%.3f", s/1e9}')
-  fi
-  full_max="${HATS_PUBLISH_VERIFY_FULL_MAX_ROWS:-20000000}"; full_max_gb="${HATS_PUBLISH_VERIFY_FULL_MAX_GB:-8}"; sample="${HATS_PUBLISH_VERIFY_SAMPLE_ROWS:-500000}"
   # run_verify.sh builds the notebook itself from these arguments (a notebook built separately would be rebuilt).
-  # Full mode loads every row into one kernel: it needs both a row limit and a byte limit (list columns weigh
-  # kilobytes per row). When either size is unknown the notebook runs on a sample, never in full mode.
-  if [[ "$nrows" =~ ^[0-9]+$ ]] && [ -n "$data_gb" ] && [ "$nrows" -le "$full_max" ] \
-     && awk -v g="$data_gb" -v m="$full_max_gb" 'BEGIN {exit !(g + 0 <= m + 0)}'; then
-    NBARGS=(--sample-rows 0)
-  else
-    echo "catalog has ${nrows:-unknown} rows and ${data_gb:-unknown} GB of data files: the notebook runs on the first $sample source rows"
-    NBARGS=(--sample-rows "$sample")
-  fi
+  # Full mode loads every row into one kernel: _common.verify_mode allows it only within a row limit, a data-size
+  # limit (list columns weigh kilobytes per row) and rows x columns x ~100 B within half the job's memory (the
+  # memwatch cap on a capped local run). Any size it cannot read gives a sample, never full mode.
+  sample=$(python - "$T" "$collection" "$(cfg names.catalog)" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from _common import verify_mode
+rows, reason = verify_mode(sys.argv[2], sys.argv[3])
+print(f"value-level notebook: {reason}", file=sys.stderr)
+print(rows)
+PY
+) || sample="${HATS_PUBLISH_VERIFY_SAMPLE_ROWS:-500000}"
+  [[ "$sample" =~ ^[0-9]+$ ]] || sample="${HATS_PUBLISH_VERIFY_SAMPLE_ROWS:-500000}"
+  NBARGS=(--sample-rows "$sample")
   if [ -n "${HATS_PUBLISH_LOCAL_CAPS:-}" ] && [ -n "${HATS_PUBLISH_MAX_MEM_GB:-}" ]; then
   # shared node: the notebook kernel is a single Python process with no memory limit of its own
     bash "$T/run_verify.sh" "${NBARGS[@]}" > run_verify.log 2>&1 & nbpid=$!; echo $nbpid > run_verify.pid

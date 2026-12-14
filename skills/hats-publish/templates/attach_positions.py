@@ -13,6 +13,7 @@ Configuration (`catalog.toml`):
     id = "object_id"
     ra = "ra"            # reference column names; they are written under [columns].ra / [columns].dec
     dec = "dec"
+    carry = ["ref_epoch"]   # optional: more reference columns copied with the position, under their own names
 
 Steps:
     1. pass over the input files reading the id column only (through the configured reader: csv/ecsv arrays, fits,
@@ -162,19 +163,20 @@ def main_catalog_dir(path: Path) -> Path:
     return path / read_properties(path / "collection.properties")["hats_primary_table_url"]
 
 
-def fetch_positions_idsearch(catalog: str, id_col: str, ra: str, dec: str, ids: np.ndarray, chunk: int) -> pa.Table:
+def fetch_positions_idsearch(catalog: str, id_col: str, ra: str, dec: str, ids: np.ndarray, chunk: int, carry=()) -> pa.Table:
     import lsdb
 
-    ref = lsdb.open_catalog(catalog, columns=[id_col, ra, dec])
+    cols = [id_col, ra, dec, *carry]
+    ref = lsdb.open_catalog(catalog, columns=cols)
     parts = []
     for i in range(0, len(ids), chunk):
-        found = ref.id_search(values={id_col: ids[i:i + chunk].tolist()})[[id_col, ra, dec]].compute()
+        found = ref.id_search(values={id_col: ids[i:i + chunk].tolist()})[cols].compute()
         parts.append(pa.Table.from_pandas(found.reset_index(drop=True), preserve_index=False))
         print(f"  id_search {min(i + chunk, len(ids)):,}/{len(ids):,} ids -> {sum(len(p) for p in parts):,} positions")
-    return pa.concat_tables(parts) if parts else pa.table({id_col: [], ra: [], dec: []})
+    return pa.concat_tables(parts) if parts else pa.table({c: [] for c in cols})
 
 
-def fetch_positions_scan(catalog: str, id_col: str, ra: str, dec: str, ids: np.ndarray, threads: int) -> pa.Table:
+def fetch_positions_scan(catalog: str, id_col: str, ra: str, dec: str, ids: np.ndarray, threads: int, carry=()) -> pa.Table:
     """Read [id, ra, dec] from every partition of the reference with an `isin` filter (row-group statistics prune the
     reads when the catalog is sorted by id)."""
     import hats
@@ -184,11 +186,12 @@ def fetch_positions_scan(catalog: str, id_col: str, ra: str, dec: str, ids: np.n
     cat = hats.read_hats(main)
     pixels = cat.get_healpix_pixels()
     wanted = pa.array(ids)
+    cols = [id_col, ra, dec, *carry]
 
     def one(pix):
         # read the three columns, then one is_in per partition: a dataset-level `isin` filter with millions of values
         # is re-evaluated per row group and ran at a few MB/s
-        t = pq.read_table(paths.pixel_catalog_file(main, pix), columns=[id_col, ra, dec])
+        t = pq.read_table(paths.pixel_catalog_file(main, pix), columns=cols)
         return t.filter(pc.is_in(t.column(id_col), value_set=wanted))
 
     out = []
@@ -198,7 +201,7 @@ def fetch_positions_scan(catalog: str, id_col: str, ra: str, dec: str, ids: np.n
                 out.append(t)
             if n % 200 == 0:
                 print(f"  scanned {n}/{len(pixels)} partitions, {sum(x.num_rows for x in out):,} positions")
-    return pa.concat_tables(out) if out else pa.table({id_col: [], ra: [], dec: []})
+    return pa.concat_tables(out) if out else pa.table({c: [] for c in cols})
 
 
 def main(argv=None) -> int:
@@ -228,6 +231,9 @@ def main(argv=None) -> int:
         pf["catalog"] = str(cfg.path(pf["catalog"]))
     id_col, ra, dec = pf["id"], pf.get("ra", "ra"), pf.get("dec", "dec")
     ra_out, dec_out = cfg["columns"]["ra"], cfg["columns"]["dec"]
+    carry = [c for c in (pf.get("carry") or [])]
+    if len(set(carry) | {id_col, ra_out, dec_out}) != len(carry) + 3:
+        raise SystemExit(f"[source.positions_from].carry {carry} repeats a name or collides with the id or coordinate columns")
     files = expand_inputs(cfg)
     if not files:
         raise SystemExit("no input files")
@@ -248,10 +254,10 @@ def main(argv=None) -> int:
     print(f"pass 1: {len(ids):,} distinct ids in {time.time() - t0:.0f}s")
     t0 = time.time()
     if len(ids) <= a.idsearch_max:
-        pos = fetch_positions_idsearch(pf["catalog"], id_col, ra, dec, ids, a.idsearch_chunk)
+        pos = fetch_positions_idsearch(pf["catalog"], id_col, ra, dec, ids, a.idsearch_chunk, carry)
     else:
-        pos = fetch_positions_scan(pf["catalog"], id_col, ra, dec, ids, a.threads)
-    pos = pos.rename_columns([id_col, ra_out, dec_out]) if pos.column_names == [id_col, ra, dec] else pos.select([id_col, ra, dec]).rename_columns([id_col, ra_out, dec_out])
+        pos = fetch_positions_scan(pf["catalog"], id_col, ra, dec, ids, a.threads, carry)
+    pos = pos.select([id_col, ra, dec, *carry]).rename_columns([id_col, ra_out, dec_out, *carry])
     n_dup = pos.num_rows - pc.count_distinct(pos.column(id_col)).as_py()
     if n_dup:
         pdf = pos.to_pandas()
@@ -290,7 +296,12 @@ def main(argv=None) -> int:
             table = table.rename_columns([rules["rename"].get(c, c) for c in table.column_names])
         # lookup instead of a hash join: Arrow joins reject list columns, and this keeps the row order
         idx = pc.index_in(table.column(id_col), value_set=pos.column(id_col))
-        joined = table.append_column(ra_out, pc.take(pos.column(ra_out), idx)).append_column(dec_out, pc.take(pos.column(dec_out), idx))
+        clash = [c for c in carry if c in table.column_names]
+        if clash:
+            raise SystemExit(f"[source.positions_from].carry {clash}: the source table already has a column of that name")
+        joined = table
+        for c in (ra_out, dec_out, *carry):
+            joined = joined.append_column(c, pc.take(pos.column(c), idx))
         missing = pc.sum(pc.is_null(joined.column(ra_out))).as_py() or 0
         if missing and drop_missing:
             joined = joined.filter(pc.is_valid(joined.column(ra_out)))

@@ -57,12 +57,16 @@ from _common import (  # noqa: E402
     HATS_FRAMES,
     OBS_REGIMES,
     check_versions,
+    covering_time_range,
+    epoch_years,
     data_files,
+    foreign_collection_keys,
     index_files,
     load_config,
     read_properties,
     parquet_write_kwargs,
     runlog,
+    time_range_from_statistics,
     writer_kwargs,
 )
 
@@ -240,11 +244,14 @@ def _table_type(props: dict) -> str:
 
 
 def check_property_files(table: Path, res: Results) -> dict:
+    # hats.properties is THE property file. hats < 0.12 also wrote a copy named `properties`; hats >= 0.12 neither
+    # writes nor reads it. A leftover copy is tolerated, but it must not disagree with hats.properties.
     a, b = table / "hats.properties", table / "properties"
-    if not a.exists() and not b.exists():
-        res.fail("properties-present", table.name, "neither hats.properties nor properties exists")
-        return {}
-    if a.exists() and b.exists():
+    if not a.exists():
+        res.fail("properties-present", table.name,
+                 "hats.properties is missing" + (" (only the legacy `properties` file exists; hats >= 0.12 does not read it)" if b.exists() else ""))
+        return read_properties(b) if b.exists() else {}
+    if b.exists():
         same = a.read_bytes() == b.read_bytes()
         drift = ""
         if not same:
@@ -257,9 +264,10 @@ def check_property_files(table: Path, res: Results) -> dict:
                     (f"; different values: {changed}" if changed else "")
             drift = drift or "; same keys and values (comments, order or whitespace differ)"
         res.check(same, "properties-files-identical", table.name,
-                  "hats.properties == properties", "hats.properties and properties differ (edit both)" + drift)
+                  "hats.properties == legacy properties copy",
+                  "hats.properties and the legacy `properties` copy differ (delete the legacy copy or edit both)" + drift)
     else:
-        res.warn("properties-files-identical", table.name, f"only {'hats.properties' if a.exists() else 'properties'} present")
+        res.ok("properties-present", table.name, "hats.properties (no legacy `properties` copy)")
     return _props(table)
 
 
@@ -394,6 +402,10 @@ def check_collection(collection: Path, cfg, res: Results) -> tuple[Path, list[Pa
     props = collection_properties(collection)
     for key in ("obs_collection", "hats_primary_table_url"):
         res.check(bool(props.get(key)), "required-properties", f"collection:{key}", props.get(key, ""), "missing")
+    foreign = foreign_collection_keys(collection)
+    res.check(not foreign, "collection-keys-pre-0.11", collection.name, "every key is one hats 0.5 to 0.10 accepts",
+              f"{foreign} in collection.properties: lsdb < 0.11 cannot open the collection (\"Unexpected extra "
+              "property\"); remove them with _common.strip_catalog_keys, the tables' properties keep them")
     margins = (props.get("all_margins") or "").split()
     default_margin = props.get("default_margin", "")
     if margins:
@@ -704,6 +716,104 @@ def check_all_null(table: Path, sample: list[Path], res: Results) -> None:
                    + (f" (+{len(names) - 15} more)" if len(names) > 15 else ""))
 
 
+def check_time_coverage(main: Path, props: dict, cfg, res: Results) -> None:
+    """t_min/t_max must cover the observation times in the data. A t_max written as a whole MJD is the end date at
+    00:00, so it ends before that day's observations; rounding to nearest can do the same on a smaller scale."""
+    cols = list(cfg["columns"].get("time") or [])
+    offset = float(cfg["columns"].get("time_mjd_offset") or 0.0)
+    t_min, t_max = (float(props[k]) if props.get(k) not in (None, "") else None for k in ("t_min", "t_max"))
+    if not cols:
+        if t_min is None and t_max is None:
+            return
+        whole = [k for k, v in (("t_min", t_min), ("t_max", t_max)) if v is not None and v.is_integer()]
+        res.check_warn(not whole, "time-coverage", main.name,
+                       f"t_min={t_min} t_max={t_max}; not compared with the data ([columns].time is empty)",
+                       f"{' and '.join(whole)} whole days (t_min={t_min} t_max={t_max}): a date without the time of day, "
+                       "and a t_max at 00:00 ends before that day's observations. Write the first and last observation "
+                       "time (t_min rounded down, t_max rounded up); name the time columns in [columns].time and this "
+                       "check compares them with the data")
+        return
+    found = time_range_from_statistics(main, cols)
+    if found is None:
+        res.fail("time-coverage", main.name, f"none of [columns].time {cols} is in the data files")
+        return
+    lo, hi, n_with, n_without = found
+    if n_with == 0:
+        res.warn("time-coverage", main.name, f"no row-group statistics for {cols}: t_min/t_max not compared with the data")
+        return
+    first, last = lo + offset, hi + offset
+    want_min, want_max = covering_time_range(first, last)
+    span = f"data span MJD {first:.6f} to {last:.6f} ({', '.join(cols)}; offset {offset})"
+    if n_without:
+        span += f"; {n_without} row groups without statistics not counted"
+    if t_min is None or t_max is None:
+        res.fail("time-coverage", main.name, f"t_min/t_max not both set; {span}; set t_min = {want_min}, t_max = {want_max}")
+        return
+    res.check(t_min <= first and t_max >= last, "time-coverage", main.name,
+              f"t_min={t_min} t_max={t_max} cover the {span}",
+              f"t_min={t_min} t_max={t_max} do not cover the {span}; set t_min = {want_min}, t_max = {want_max}")
+
+
+EPOCH_COLUMN_NAMES = ("ref_epoch", "coord_epoch", "position_epoch", "epoch")
+
+
+def check_coordinate_epoch(main: Path, props: dict, cfg, res: Results) -> None:
+    """hats_coordinate_epoch is one word for every row. It must equal the per-row epoch column when that column holds
+    one value, and be empty when it holds several. Positions copied from a reference catalog have that catalog's epochs."""
+    test = "coordinate-epoch"
+    word = (props.get("hats_coordinate_epoch") or "").strip()
+    col = (cfg["columns"].get("epoch") or "").strip()
+    ref = ((cfg["source"].get("positions_from") or {}).get("catalog") or "").strip()
+    if word and epoch_years(word) is None:
+        res.fail(test, main.name, f"hats_coordinate_epoch={word!r} is not an epoch such as J2016.0")
+        return
+    if col:
+        found = time_range_from_statistics(main, [col])
+        if found is None:
+            res.fail(test, main.name, f"[columns].epoch {col!r} is not in the data files"
+                     + (f"; positions come from {ref}: copy the column with [source.positions_from].carry" if ref else ""))
+            return
+        lo, hi, n_with, n_without = found
+        if n_with == 0:
+            res.warn(test, main.name, f"no row-group statistics for {col}: hats_coordinate_epoch not compared with the data")
+            return
+        note = f" ({n_without} row groups without statistics not counted)" if n_without else ""
+        if lo == hi:
+            res.check(bool(word) and abs(epoch_years(word) - lo) < 1e-6, test, main.name,
+                      f"hats_coordinate_epoch={word} equals {col} in every row{note}",
+                      f"{col} is {lo} in every row{note} but hats_coordinate_epoch={word or '(empty)'}; set it to J{lo}")
+        else:
+            res.check(not word, test, main.name,
+                      f"{col} spans {lo} to {hi}{note}; hats_coordinate_epoch is empty, as it must be",
+                      f"hats_coordinate_epoch={word} but {col} spans {lo} to {hi}{note}: one word cannot describe these rows. "
+                      f"Leave hats_coordinate_epoch empty and say in obs_description that ra/dec are at the epoch in {col}")
+        return
+    if ref:
+        ref_main = Path(ref) if (Path(ref) / "dataset").exists() else \
+            Path(ref) / read_properties(Path(ref) / "collection.properties")["hats_primary_table_url"]
+        ref_word = (read_properties(ref_main / "hats.properties").get("hats_coordinate_epoch") or "").strip()
+        same = bool(word) and bool(ref_word) and abs(epoch_years(word) - (epoch_years(ref_word) or -1.0)) < 1e-6
+        if word:
+            res.check(same, test, main.name,
+                      f"hats_coordinate_epoch={word}, as in the catalog the positions come from ({ref})",
+                      f"hats_coordinate_epoch={word}, but the positions come from {ref}, which has "
+                      f"{'hats_coordinate_epoch=' + ref_word if ref_word else 'no single epoch'}. Copy its epoch column with "
+                      "[source.positions_from].carry, name it in [columns].epoch, and this check compares the rows")
+        else:
+            res.check_warn(not ref_word, test, main.name,
+                           f"hats_coordinate_epoch empty; the catalog the positions come from ({ref}) has none either",
+                           f"hats_coordinate_epoch is empty but the catalog the positions come from ({ref}) has {ref_word}")
+        return
+    if not word:
+        return
+    names = pq.read_schema(main / "dataset" / "_common_metadata").names if (main / "dataset" / "_common_metadata").exists() else []
+    hints = [n for n in names if n in EPOCH_COLUMN_NAMES]
+    res.check_warn(not hints, test, main.name,
+                   f"hats_coordinate_epoch={word}; not compared with the data ([columns].epoch is empty)",
+                   f"hats_coordinate_epoch={word} and the table has the column {hints}: if it holds the epoch of ra/dec of each "
+                   "row, name it in [columns].epoch and this check compares it with the property")
+
+
 def check_served_defects(main: Path, margins: list[Path], props: dict, cfg, res: Results) -> None:
     """Checks for the defects found on served catalogs; each one is skipped with a WARN if it cannot run."""
     sample = guarded(res, "sample-partitions", main.name, sample_partitions, main)
@@ -722,6 +832,8 @@ def check_served_defects(main: Path, margins: list[Path], props: dict, cfg, res:
         guarded(res, "margin-schema-matches", m.name, check_margin_schema, main, m, res)
         guarded(res, "margin-pixels-subset", m.name, check_margin_pixels, main, m, res)
     guarded(res, "point-map-order", main.name, check_point_map, main, props, res)
+    guarded(res, "time-coverage", main.name, check_time_coverage, main, props, cfg, res)
+    guarded(res, "coordinate-epoch", main.name, check_coordinate_epoch, main, props, cfg, res)
     if sample:
         guarded(res, "sampled-values", main.name, check_sampled_values, main, props, cfg, sample, res)
         guarded(res, "sampled-all-null-columns", main.name, check_all_null, main, sample, res)

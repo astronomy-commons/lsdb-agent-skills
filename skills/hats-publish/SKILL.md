@@ -98,19 +98,27 @@ Phases in order. **Bold** steps stop and wait for the user. Each phase starts an
    the review checklist with the user.
 7. Document and archive. Add `catalog.toml`, the scripts used and the executed notebook to the data.lsdb.io
    `imports/` directory with a row at the top of its README (part of the site pull request).
-8. **Host** (`reference/publishing.md`). Run `publish_web.sh --check` and `publish_mirror.sh --check`, show the
-   previews (what would be copied, and what the destination already holds), and only after the user's approval run
-   them with `--yes` (without one of the two flags they stop; a destination that holds files the build lacks stops
-   them before writing unless `--replace` is given, which deletes the stale files): copy, group, checksum manifest,
-   per-table `hats_status` and `hats_service_url` (with `[hosting].version` the copy goes to
-   `<collection>_<version>` and the stable `<collection>` path becomes a symlink to it, switched only after the
-   checks), symlink on the web host, public open test with
-   `lsdb.open_catalog` on the collection root (a failure reverts the symlink), then the autoindex description; the
-   mirror copy is re-verified into `verify_results_mirror.csv`.
+8. Host (`reference/publishing.md`). As soon as phase 6 ends without a FAIL, publish on every target in
+   `[hosting].targets` without waiting for the user (`[hosting].publish_when_verified`, default true; the interview
+   records the choice): run `publish_web.sh --check` and `publish_mirror.sh --check`, then both with `--yes`, and
+   report the previews and the results afterwards. In a run with several collections each one is published when it
+   passes, without waiting for the others. **Stop and ask instead** when any check of phase 6 failed or was skipped
+   for a reason other than "does not apply"; when a preview shows files at the destination that the build lacks
+   (`--replace` deletes them, so it is the user's decision); when the public name is already served and
+   `[hosting].version` is empty; when `publish_when_verified = false`; or when a script stops with an error. What
+   the scripts do with `--yes` (without `--check` or `--yes` they stop): copy (`HATS_PUBLISH_RSYNC_STREAMS`
+   for parallel streams), group, checksum manifest, per-table `hats_status` and `hats_service_url`, the public link
+   (default layout: a relative symlink in the published directory to the collection in the flat store), public open
+   test with `lsdb.open_catalog` on the collection root (retried for a short while; a failure reverts the link),
+   then the autoindex description; the mirror copy is re-verified into `verify_results_mirror.csv`. A served copy
+   is never written into: a re-publish under the same name takes a new `[hosting].version`, copied beside it and
+   switched after the checks (`reference/publishing.md`, "Layouts").
 9. **Register.** `make_site_entry.py` writes the page entry and the density map on a branch in a data.lsdb.io clone
-   (merging into an existing entry) and stages it; **ask for the commit message**; the pull request is the user's.
-   After it is merged and deployed, `registry_entry.py` runs the registry generator on a branch in a registry clone
-   for the user's pull request; it requires a clean site clone at `origin/main`.
+   (`--worktree <path>` for a clone with other work checked out; merging into an existing entry), checks its URLs and
+   stages it; **ask for the commit message**; the pull request is the user's. Merging does not deploy: a GitHub
+   release of the site does, and `<site>/VERSION` shows the live commit. After the page is live,
+   `registry_entry.py` runs the registry generator on a branch in a registry clone for the user's pull request; it
+   requires a clean site clone at `origin/main`.
 10. Close out. `NOTES.md` from the template; open items (mirrors, registry, deployment, retirement of a previous
     version); `run_log.py feedback` with the user for what was unclear, manual or wrong in the defaults;
     `run_log.py render --scrub` and offer a pull request adding the log to `runlogs/` in this repository.
@@ -154,6 +162,7 @@ One line each; details and more in `reference/pitfalls.md`.
 
 - One Dask task per input file: split huge files, use indexed readers for thousands of small ones.
 - Rows without coordinates stop the mapping stage: trial-import first, filter and count them.
+- FITS integer TNULL values (int64 max, 2147483647, 32767) are written as data unless `[reader].tnull_to_null = true`.
 - Gzipped CSV inputs need `compression="gzip"` (the reader gets an open handle); the import adds it for `.gz` files.
 - `expected_total_rows` must match or the pipeline stops after binning; it is a check, not a hint.
 - Start from the hats Parquet defaults (hats, hats-import, lsdb >= 0.11.1): ZSTD 15, page index, BYTE_STREAM_SPLIT
@@ -164,13 +173,16 @@ One line each; details and more in `reference/pitfalls.md`.
   defaults turns a column named `NA` into NaN: read it with `keep_default_na=False`.
 - `use_schema_file` decides the written columns: a schema column the reader does not produce is written all-null.
 - Default columns must exist in the schema; nested columns use `frame.subcol`.
-- hats writes `hats.properties` and `properties`; edit both or neither.
+- `hats.properties` is the property file; read and edit that one. hats < 0.12 also wrote a legacy copy named
+  `properties` (hats >= 0.12 neither writes nor reads it): when a build still has one, edit both or delete the copy.
 - `hats_release_date` is the HATS note's date, not the data's; put data dates in `t_min`/`t_max`.
 - A margin may hold extra rows, never fewer: verify by containment.
 - Margins and indexes carry the build path in `hats_primary_table_url`; the publish scripts make it relative.
 - Open collections at the root; the page must point at the collection root.
-- The web `.htaccess` is first-match and prefix-match; the publish script inserts before generic entries and
-  writes by copy, not rename (sticky directory).
+- The web `.htaccess` is first-match and prefix-match; the publish script inserts before generic entries, rewrites
+  it in place after a backup, and restores it when the listing stops loading.
+- The publish script logs in from the build machine to the data host; through a forwarded SSH agent only while the
+  agent is there, so all parallel streams start at once and a failed one is re-run from a session with the agent.
 - Inputs whose columns differ by region lose columns silently in reducing: conform to one schema
   (`[reader].conform_schema`, any format), trial each region.
 - `_metadata` cannot exceed 4 GiB: `estimate_threshold.py` predicts it; `create_metadata = false` for huge catalogs.

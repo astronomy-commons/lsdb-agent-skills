@@ -2,8 +2,9 @@
 
 The HATS note (https://www.ivoa.net/documents/Notes/HATS/) defines the `hats.properties` keys; hats-import
 writes the structural ones and takes the descriptive ones from `[properties]` in `catalog.toml`
-(https://hats-import.readthedocs.io/en/stable/catalogs/properties.html). hats writes two files with the same
-content, `hats.properties` and `properties`; any edit after the import must go to both.
+(https://hats-import.readthedocs.io/en/stable/catalogs/properties.html). The property file is
+`hats.properties`. hats < 0.12 also wrote a copy named `properties`, which hats >= 0.12 neither writes nor reads;
+when a build still has one, any edit after the import must go to both.
 
 ## Set these from the survey's release page and paper
 
@@ -13,7 +14,7 @@ content, `hats.properties` and `properties`; any edit after the import must go t
 | `obs_description` | a paragraph on content and selection | release page |
 | `obs_regime` | one of Radio, Millimeter, Infrared, Optical, UV, EUV, X-ray, Gamma-ray | survey |
 | `hats_frame` | equatorial, galactic or ecliptic | the coordinate columns used |
-| `hats_coordinate_epoch` | epoch of the positions, e.g. J2016.0 | data model |
+| `hats_coordinate_epoch` | epoch of the positions, e.g. J2016.0. One word for every row: set it only when all rows are at that epoch, and leave it empty when a column gives a different epoch per row (name that column in `[columns].epoch`, say so in `obs_description`). Positions copied from another catalog are at that catalog's epochs, not at the release epoch | data model, then measured: minimum and maximum of the epoch column (checked by `coordinate-epoch`) |
 | `bib_reference`, `bib_reference_url` | the paper to cite | release page |
 | `obs_ack` | acknowledgment text the survey asks for | release page |
 | `obs_copyright`, `obs_copyright_url` | terms of the original data | release page |
@@ -21,7 +22,7 @@ content, `hats.properties` and `properties`; any edit after the import must go t
 | `prov_progenitor` | where the input files came from | the download |
 | `creator_did` | IVOID of this HATS, the same identifier the registry assigns | `<[registry].authority>/<id>` |
 | `publisher_id`, `hats_creator` | who publishes and who built it | the publishing team |
-| `t_min`, `t_max` | observing period in MJD | survey |
+| `t_min`, `t_max` | first and last observation time in MJD, with the time of day: `t_min` rounded down, `t_max` rounded up. A bare end date (whole MJD) is that day at 00:00 and leaves out its observations | measured from the time columns when the catalog has them (`[columns].time`, checked by `time-coverage`), else the start and end times the survey states |
 | `data_ucd` | UCD of the data if one applies | survey |
 
 ## Set these from the import decisions

@@ -8,6 +8,8 @@
 #      empty; an empty value, as job.sbatch exports on a dedicated node, means no cap)
 #   3. strip ipywidget residue so the stored outputs render everywhere
 #   4. print the PASS/FAIL/SKIP lines and exit non-zero on any FAIL or execution error (SKIP is not a failure)
+# The notebook writes verify_<catalog>.progress.log next to itself: one line per cell start and end with the
+# kernel's memory, printed here when the execution dies.
 # The notebook itself appends the "verify-values" entry to runlog.jsonl.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,6 +85,8 @@ PARSE=$?
 
 if [ $STATUS -ne 0 ]; then
   echo "nbconvert exited with $STATUS; see ${NB%.ipynb}.nbconvert.log"
+  # a kernel killed for memory leaves no executed notebook: the progress log shows the last cell started and its memory
+  [ -s "${NB%.ipynb}.progress.log" ] && { echo "last lines of ${NB%.ipynb}.progress.log:"; tail -n 4 "${NB%.ipynb}.progress.log"; }
   python "$HERE/run_log.py" end verify-values --status fail --note "nbconvert exited $STATUS" 2>/dev/null || true
   exit $STATUS
 fi

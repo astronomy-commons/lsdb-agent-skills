@@ -55,7 +55,10 @@ Some products carry only an object id (Gaia's variability and astrophysical-para
 by object). Set `[source.positions_from]` (reference collection with an index on the id, the id column, the reference
 `ra`/`dec` names) and run `attach_positions.py` before the import: it collects the ids, fetches the positions once
 (chunked `id_search` up to about a million ids, a column-pruned partition scan above that) and writes the source as
-Parquet with the positions merged by id. The import and the verification loader then read those files.
+Parquet with the positions merged by id. The import and the verification loader then read those files. The copied
+positions are at the epochs of the reference catalog: when it has a column with the epoch of each row, copy it too
+(`carry = ["<epoch column>"]`) and name it in `[columns].epoch`, and set `hats_coordinate_epoch` from that column,
+not from the release.
 
 ## Array columns in ECSV-headed CSV
 
@@ -118,6 +121,16 @@ hats-import from the threshold: `_<N>arcs` below 60 arcsec, `_<N>arcmin` from 60
 `_<N>msec` below 1 arcsec (the number is truncated to an integer); exactly one margin is the default.
 Index tables are named `<catalog>_<column>`; they are flat Parquet tables, so only the codec and page-index writer
 settings apply to them.
+
+hats-import >= 0.12 writes `README.md`, `index.html`, `skymap.png` and `partition_info.png` for every table by
+default (`create_summary_md`, `create_summary_html`, `create_skymap_png`, `create_partition_info_png`).
+`import_collection.py` sets these to false where the installed hats-import has them: `write_ancillary.py` is the
+only writer of these files, so the previews are not rendered twice. It writes them for the collection and the main
+catalog (with the provenance section), then `README.md` and `index.html` for every margin and index table (hats'
+margin and index templates), `partition_info.png` for every margin (not for an empty one: nothing to draw), and
+copies of the main catalog's `skymap.png` and `partition_info.png` into the collection directory.
+`write_ancillary.py --extensions-only` adds only that second group to an existing collection and leaves the main
+catalog as it is. `create_per_partition_stats` stays on.
 
 ## Properties written by hats-import
 
@@ -216,7 +229,7 @@ The skill's reimport route (`route = "reimport"`, `reimport_from`) does the same
   read the partition files.
 
 Trial of a catalog you hold only remotely or in part. `--trial-file` needs one partition file and the source's
-metadata, not the whole catalog. Build a mini-source: a catalog directory with the source's `properties`,
+metadata, not the whole catalog. Build a mini-source: a catalog directory with the source's
 `hats.properties`, `partition_info.csv`, `dataset/_common_metadata`, `point_map.fits` or `skymap*.fits`, and one
 partition file at its original relative path (`dataset/Norder=N/Dir=D/Npix=P.parquet`). Point `[run].reimport_from`
 at it for the trial and at the real source for the full run.

@@ -5,18 +5,21 @@
 #
 # Reads catalog.toml ([run], [names], [hosting]) and the HATS_PUBLISH_MIRROR_* site variables (CONFIG.md).
 # Steps: rsync into the destination, set the unix group, verify a sha256 manifest of every file, stamp per-copy
-# properties (hats_status; hats_service_url = <MIRROR_URL>/<survey>/<collection>/<table> for every table when
-# MIRROR_URL is set; relative hats_primary_table_url) on the copy only, then re-run verify_structure.py on the copy
-# when it is available (results in verify_results_mirror.csv, so the build's verify_results.csv is kept).
+# properties (hats_status; hats_service_url = <MIRROR_URL>/<path>/<table> for every table when MIRROR_URL is set;
+# relative hats_primary_table_url) on the copy only, then re-run verify_structure.py on the copy when it is
+# available (results in verify_results_mirror.csv, so the build's verify_results.csv is kept).
+# <path> is [hosting].mirror_path, default <survey>/<collection> (the same path make_site_entry.py puts on the page).
 # Layout:
-#   [hosting].version set (e.g. "2026-10"): the destination is <MIRROR_ROOT>/<survey>/<collection>_<version>/ and
-#     the stable path <MIRROR_ROOT>/<survey>/<collection> is a relative symlink to it, created or re-pointed
+#   [hosting].version set (e.g. "2026-10"): the destination is <MIRROR_ROOT>/<path>_<version>/ and
+#     the stable path <MIRROR_ROOT>/<path> is a relative symlink to it, created or re-pointed
 #     atomically only after the copy, the checksums, the properties and the verification succeeded. The previous
 #     target stays on disk and is named as the copy to retire later. A real directory at the stable path (a legacy
 #     unversioned copy) stops the script with the rename to run first: the script never renames or deletes a
 #     served copy.
 #   [hosting].version empty: the legacy layout, the destination is the stable path itself.
-# Both layouts refuse to write when [run].reimport_from or the local collection is the destination or inside it.
+# Both layouts refuse to write when [run].reimport_from or the local collection is the destination or inside it, and
+# when the stable path or the destination exists and is not a HATS collection (a top-level symlink, or a top-level
+# directory that is neither a HATS table nor part of the local collection: a working directory), also with --replace.
 # --check performs only read-only probes and reports what would change, including the file count of an existing
 # copy and the files in it that the local collection does not have; --yes is required to write anything.
 # When the destination already holds files that the local collection does not have, --yes stops before writing
@@ -67,18 +70,21 @@ print(f"VERSION={shlex.quote(version)}")
 print(f"REIMPORT_FROM={shlex.quote('' if not reimport or '://' in reimport else str(cfg.path(reimport)))}")
 print(f"SRC={shlex.quote(str(cfg.collection_path))}")
 print(f"WORK_DIR={shlex.quote(str(cfg.work_dir))}")
+print(f"MIRROR_REL={shlex.quote(cfg.mirror_relpath)}")
 PY
 )"
 export HATS_PUBLISH_RUNLOG="$WORK_DIR/runlog.jsonl"
 log() { python "$HERE/run_log.py" event publish-mirror --note "$1" >/dev/null 2>&1 || true; }
 step() { printf '\n== %s\n' "$*"; }
 
-SURVEY_DIR="$HATS_PUBLISH_MIRROR_ROOT/$SURVEY"
-STABLE="$SURVEY_DIR/$COLLECTION"                               # the path users and hats_service_url address
+STABLE="${HATS_PUBLISH_MIRROR_ROOT%/}/$MIRROR_REL"                # the path users and hats_service_url address
+SURVEY_DIR="$(dirname "$STABLE")"; NAME="$(basename "$STABLE")"   # NAME: the collection's name at the mirror
 if [ -n "$VERSION" ]; then DEST="${STABLE}_$VERSION"; else DEST="$STABLE"; fi
 SERVICE_URL=""
-[ -n "$MIRROR_URL" ] && SERVICE_URL="$MIRROR_URL/$SURVEY/$COLLECTION"
+[ -n "$MIRROR_URL" ] && SERVICE_URL="${MIRROR_URL%/}/$MIRROR_REL"
 [ -d "$SRC" ] || { echo "local collection not found: $SRC" >&2; exit 2; }
+# top-level names of the local collection: what an existing destination may hold besides HATS tables
+SRC_TOP="$(cd "$SRC" && for e in * .[!.]*; do { [ -e "$e" ] || [ -L "$e" ]; } && printf '%s ' "$e"; done; true)"
 
 read -r -d '' STAMP_PY <<'PY' || true
 import sys
@@ -110,13 +116,35 @@ for table in tables:
 print(f"stamped {changed} property files in {len(tables)} tables (hats_status=public {status} clonableOnce)")
 PY
 
-# ---- versioned layout: state of the stable path (same code as publish_web.sh, which runs it on the data host) --
+# ---- state of the stable path (same code as publish_web.sh's webtree layout, which runs it on the data host) ----
 read -r -d '' STABLE_PROBE <<'SH' || true
-# args: stable path, main catalog name, destination. Prints the state of the stable path, the resolved destination
-# and "end" (output without "end" means the probe did not complete).
-s=$1; cat=$2; dest=$3
+# $1 = directory, $ALLOW = " <top-level names of the local collection> ". Prints nothing for a copy of a HATS
+# collection (complete or interrupted), else the reasons: a top-level symlink; a top-level directory that is not a
+# HATS table and not in the local collection (raw files, a build tree, a working directory); without
+# collection.properties, a top-level file the local collection does not have.
+is_coll() {
+  d=$1; why=""; props=0
+  [ -f "$d/collection.properties" ] && props=1
+  for e in "$d"/* "$d"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    n=${e##*/}
+    case "$ALLOW" in *" $n "*) known=1 ;; *) known=0 ;; esac
+    if [ -L "$e" ]; then why="$why${why:+; }top-level symlink $n"
+    elif [ -d "$e" ]; then
+      [ "$known" = 1 ] || [ -f "$e/hats.properties" ] || [ -f "$e/properties" ] || why="$why${why:+; }top-level directory $n is not a HATS table"
+    elif [ "$props" = 0 ] && [ "$known" = 0 ]; then why="$why${why:+; }no collection.properties and a file $n the build does not have"
+    fi
+  done
+  printf '%s' "$why" | cut -c1-400
+}
+# args: stable path, main catalog name, destination, top-level names of the local collection. Prints the state of
+# the stable path, why the destination is not a collection (empty when it is or does not exist), the resolved
+# destination and "end" (output without "end" means the probe did not complete).
+s=$1; cat=$2; dest=$3; ALLOW=" $4 "
 if [ -L "$s" ]; then
   printf 'symlink\t%s\t%s\n' "$(readlink "$s")" "$(readlink -m "$s")"
+elif [ -d "$s" ] && [ -n "$(is_coll "$s")" ]; then
+  printf 'notcollection\t%s\n' "$(is_coll "$s")"
 elif [ -d "$s" ]; then
   label=""; from="the directory's modification time"
   for f in "$s/collection.properties" "$s/$cat/hats.properties" "$s/$cat/properties"; do
@@ -132,6 +160,8 @@ elif [ -e "$s" ]; then
 else
   printf 'absent\n'
 fi
+why=""; if [ "$dest" != "$s" ] && [ -d "$dest" ] && [ ! -L "$dest" ]; then why=$(is_coll "$dest"); fi
+printf 'destwhy\t%s\n' "$why"
 printf 'dest\t%s\n' "$(readlink -m "$dest")"
 echo end
 SH
@@ -152,6 +182,7 @@ echo "$1/$2 -> $(readlink "$2")"
 SH
 
 STABLE_STATE=""; STABLE_LINK=""; STABLE_TARGET=""; STABLE_LABEL=""; STABLE_TAKEN=0; STABLE_LABEL_FROM=""; BLOCKED=0
+STABLE_WHY=""; DEST_WHY=""
 DEST_REAL="$(realpath -m "$DEST")"
 parse_probe() {   # $1 = output of STABLE_PROBE; sets STABLE_* and DEST_REAL; fails on incomplete output
   [ "$(tail -n 1 <<< "$1")" = "end" ] || return 1
@@ -160,14 +191,16 @@ parse_probe() {   # $1 = output of STABLE_PROBE; sets STABLE_* and DEST_REAL; fa
   case "$STABLE_STATE" in
     symlink) IFS=$'\t' read -r _ STABLE_LINK STABLE_TARGET <<< "$line" ;;
     dir) IFS=$'\t' read -r _ STABLE_LABEL STABLE_TAKEN STABLE_LABEL_FROM <<< "$line" ;;
+    notcollection) STABLE_WHY="${line#notcollection$'\t'}" ;;
     absent|other) ;;
     *) return 1 ;;
   esac
+  DEST_WHY="$(sed -n 's/^destwhy\t//p' <<< "$1")"
   DEST_REAL="$(sed -n 's/^dest\t//p' <<< "$1")"
   [ -n "$DEST_REAL" ]
 }
 report_stable() {   # prints the stable path state; sets BLOCKED for a state the script does not change
-  local ver="${COLLECTION}_$VERSION" new="${COLLECTION}_$STABLE_LABEL"
+  local ver="${NAME}_$VERSION" new="${NAME}_$STABLE_LABEL"
   case "$STABLE_STATE" in
     absent) echo "stable path: $STABLE (absent): created as a symlink -> $ver after the copy" ;;
     symlink)
@@ -183,12 +216,18 @@ report_stable() {   # prints the stable path state; sets BLOCKED for a state the
       echo "STOP: stable path $STABLE is a real directory (a legacy unversioned copy); this script never renames"
       echo "  or deletes a served copy. Rename it to a versioned name, leave a symlink in its place (it keeps"
       echo "  serving), then re-run:"
-      echo "    cd '$SURVEY_DIR' && mv -T '$COLLECTION' '$new' && ln -s '$new' '$COLLECTION'"
+      echo "    cd '$SURVEY_DIR' && mv -T '$NAME' '$new' && ln -s '$new' '$NAME'"
       echo "  (label $STABLE_LABEL from $STABLE_LABEL_FROM)"
       if [ "$STABLE_TAKEN" = 1 ]; then echo "  $new exists already: choose another label"; fi
       if [ "$STABLE_LABEL" = "$VERSION" ]; then echo "  that label equals [hosting].version: choose another label for the old copy"; fi ;;
+    notcollection)
+      BLOCKED=1
+      echo "STOP: $STABLE exists and is not a HATS collection ($STABLE_WHY): a working directory or another"
+      echo "  product, not a copy to replace. Set [hosting].mirror_path to a free path (relative to the mirror root;"
+      echo "  the page URL follows it), or move the directory away." ;;
     other) BLOCKED=1; echo "STOP: $STABLE exists and is neither a directory nor a symlink; move it away and re-run" ;;
   esac
+  if [ -n "$DEST_WHY" ]; then BLOCKED=1; echo "STOP: the destination $DEST exists and is not a HATS collection ($DEST_WHY)"; fi
   return 0
 }
 under() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }   # $1 is $2 or inside it
@@ -247,7 +286,7 @@ if [ "$CHECK" -eq 0 ] && [ "$YES" -eq 0 ]; then
 fi
 
 # ---- up front, before anything is written: destination, stable path, input guards ----------------------------
-rc=0; out="$(bash -c "$STABLE_PROBE" probe "$STABLE" "$CATALOG" "$DEST" 2>&1)" || rc=$?
+rc=0; out="$(bash -c "$STABLE_PROBE" probe "$STABLE" "$CATALOG" "$DEST" "$SRC_TOP" 2>&1)" || rc=$?
 { [ "$rc" -eq 0 ] && parse_probe "$out"; } || { echo "cannot read the state of $STABLE (exit $rc):" >&2; echo "$out" >&2; exit 1; }
 if [ -n "$VERSION" ]; then
   echo "versioned destination: $DEST"
@@ -259,6 +298,7 @@ else
          "Nothing was written." >&2
     exit 1
   fi
+  if [ "$STABLE_STATE" = "notcollection" ] || [ "$STABLE_STATE" = "other" ]; then report_stable; fi
 fi
 SRC_REAL="$(realpath -m "$SRC")"
 if under "$SRC_REAL" "$DEST_REAL" || under "$DEST_REAL" "$SRC_REAL"; then
@@ -303,7 +343,7 @@ if [ "$CHECK" -eq 1 ]; then
     echo "copy exists: $(wc -l < "$DEST_LIST") files; $EXTRA_N of them are not in the local collection"
     [ "$EXTRA_N" -gt 0 ] && LC_ALL=C comm -13 "$LOCAL_LIST" "$DEST_LIST" | head -10 | sed 's/^/  extra: /' \
       && echo "  --yes stops on these; --yes --replace deletes them"
-    grep -h "^hats_status\|^hats_service_url" "$DEST/$CATALOG/properties" 2>/dev/null | sed 's/^/  /' || true
+    grep -h "^hats_status\|^hats_service_url" "$DEST/$CATALOG/hats.properties" 2>/dev/null | sed 's/^/  /' || true
   else
     echo "copy absent"
     [ -w "$(dirname "$DEST")" ] || [ -w "$HATS_PUBLISH_MIRROR_ROOT" ] || echo "warning: no write access under $HATS_PUBLISH_MIRROR_ROOT" >&2
@@ -330,8 +370,8 @@ space_guard wait || exit 1
 step "a. rsync $SRC -> $DEST"
 # a new survey directory gets the same mode (and group) as the copies, not the login umask
 if [ ! -d "$SURVEY_DIR" ]; then
-  mkdir -m 2775 "$SURVEY_DIR"
-  [ -n "$MIRROR_GROUP" ] && chgrp "$MIRROR_GROUP" "$SURVEY_DIR"
+  mkdir -p "$SURVEY_DIR" && chmod 2775 "$SURVEY_DIR"
+  if [ -n "$MIRROR_GROUP" ]; then chgrp "$MIRROR_GROUP" "$SURVEY_DIR"; fi
 fi
 mkdir -p "$DEST"
 "${RSYNC[@]}" ${DELETE[@]+"${DELETE[@]}"} --info=stats1 "$SRC/" "$DEST/"
@@ -364,9 +404,9 @@ fi
 
 RETIRE=""
 if [ -n "$VERSION" ]; then
-  step "f. stable path $STABLE -> ${COLLECTION}_$VERSION"
+  step "f. stable path $STABLE -> ${NAME}_$VERSION"
   # the state is read again: the copy may have taken hours, and a changed stable path is not overwritten
-  rc=0; out="$(bash -c "$STABLE_PROBE" probe "$STABLE" "$CATALOG" "$DEST" 2>&1)" || rc=$?
+  rc=0; out="$(bash -c "$STABLE_PROBE" probe "$STABLE" "$CATALOG" "$DEST" "$SRC_TOP" 2>&1)" || rc=$?
   { [ "$rc" -eq 0 ] && parse_probe "$out"; } || { echo "cannot read the state of $STABLE (exit $rc):" >&2; echo "$out" >&2; exit 1; }
   case "$STABLE_STATE" in
     absent|symlink) ;;
@@ -376,7 +416,7 @@ if [ -n "$VERSION" ]; then
   if [ "$STABLE_STATE" = "symlink" ] && [ "$STABLE_TARGET" = "$DEST_REAL" ]; then
     echo "$STABLE already points at this version"
   else
-    bash -c "$SWITCH_SH" switch "$SURVEY_DIR" "$COLLECTION" "${COLLECTION}_$VERSION" "$MIRROR_GROUP"
+    bash -c "$SWITCH_SH" switch "$SURVEY_DIR" "$NAME" "${NAME}_$VERSION" "$MIRROR_GROUP"
     if [ "$STABLE_STATE" = "symlink" ]; then RETIRE="$STABLE_TARGET"; fi
   fi
 fi
@@ -384,7 +424,7 @@ log "mirror copy at $DEST${SERVICE_URL:+ ($SERVICE_URL)}"
 echo
 echo "mirror copy: $DEST${SERVICE_URL:+  served at $SERVICE_URL when the mirror service is up}"
 if [ -n "$VERSION" ]; then
-  echo "stable path: $STABLE -> ${COLLECTION}_$VERSION"
+  echo "stable path: $STABLE -> ${NAME}_$VERSION"
   if [ -n "$RETIRE" ]; then
     echo "previous version kept on disk: $RETIRE (retire it later; reference/publishing.md \"Retiring a previous version\")"
   fi

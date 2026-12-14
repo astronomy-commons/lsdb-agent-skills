@@ -20,6 +20,7 @@ partitioning, properties, writer settings, Dask size and temporary directories.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import shutil
 import sys
@@ -30,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
     apply_dask_resources, check_versions, first_listed_file, input_files, input_size_report,
     load_config, pin_cpus, properties_dict, read_properties, reimport_files, reimport_source, row_group_kwargs, runlog,
-    validate_properties, writer_kwargs,
+    strip_catalog_keys, validate_properties, writer_kwargs,
 )
 
 
@@ -54,7 +55,7 @@ def file_reader(cfg, files=None, coordinate_filter=True, chunksize=None):
     """A hats-import reader built from [reader] for [source].format (coordinate_filter=False before positions exist).
 
     Wrapper order (the verification loader applies the same steps in the same order): base reader (keep-list,
-    companions, derive, pack_nested) -> ECSV arrays -> [columns] rules -> strip_strings -> conform_schema ->
+    companions, derive, pack_nested) -> FITS TNULL to null -> ECSV arrays -> [columns] rules -> strip_strings -> conform_schema ->
     coordinate filter. For the indexed formats `files` are the index files; only the first data file they list is
     looked at (gzip and ECSV-header detection)."""
     from hats_import.catalog.file_readers import IndexedParquetReader, ParquetPyarrowReader, get_file_reader
@@ -119,6 +120,12 @@ def file_reader(cfg, files=None, coordinate_filter=True, chunksize=None):
         raise SystemExit(f"unsupported [source].format {fmt!r}")
     if reader is None:
         reader = get_file_reader(fmt, **kwargs)
+    if r.get("tnull_to_null"):
+        if fmt != "fits":
+            raise SystemExit("[reader].tnull_to_null applies to FITS sources only")
+        from readers import TnullToNullReader
+
+        reader = TnullToNullReader(reader, hdu=int(r.get("hdu", 1)))
     if fmt in ("csv", "tsv", "indexed_csv") and ecsv_arrays:
         from readers import EcsvArrayReader
 
@@ -347,6 +354,12 @@ def collection_args(cfg, files: list[str], output_path: Path, name: str, catalog
 
     d = cfg["dask"]
     tmp = d.get("tmp_dir") or str(cfg.build_root / "tmp")
+    # hats-import >= 0.12 writes README.md, index.html and the PNG previews for every table by default;
+    # write_ancillary.py writes them for the collection and the main catalog, so the import writes none of them
+    # (passed only where the installed hats-import has the argument: older versions do not write them)
+    known = {f.name for f in dataclasses.fields(CollectionArguments)}
+    previews = {k: False for k in ("create_summary_md", "create_summary_html", "create_skymap_png",
+                                   "create_partition_info_png") if k in known}
     args = CollectionArguments(
         output_path=str(output_path),
         output_artifact_name=name,
@@ -364,6 +377,7 @@ def collection_args(cfg, files: list[str], output_path: Path, name: str, catalog
         dask_n_workers=int(d.get("n_workers", 1)),   # the capped values when apply_dask_resources ran
         dask_threads_per_worker=int(d.get("threads_per_worker", 1)),
         simple_progress_bar=True,
+        **previews,
     )
     kwargs = (reimport_kwargs(cfg, reimport_source(cfg), files) if cfg["run"].get("route") == "reimport"
               else catalog_kwargs(cfg, files))
@@ -482,8 +496,12 @@ def main(argv=None) -> int:
         runlog(cfg, "end", phase, f"FAILED: {type(exc).__name__}: {exc}", status="fail", elapsed_s=round(time.time() - t0, 1))
         raise
     elapsed = round(time.time() - t0, 1)
+    # hats-import copies the catalog keys into collection.properties; readers before hats 0.11 reject them there
+    removed = strip_catalog_keys(args.catalog_path)
+    if removed:
+        print(f"collection.properties: removed {removed} (kept in the tables' properties; lsdb < 0.11 rejects them here)")
     runlog(cfg, "end", phase, "pipeline finished", status="ok", elapsed_s=elapsed, output=str(args.catalog_path),
-           versions=versions)
+           versions=versions, collection_keys_removed=removed)
     print(f"done in {elapsed} s -> {args.catalog_path}")
     if not a.trial_file:
         print("next: write_ancillary.py (thumbnail, previews, README) then verify_structure.py")
