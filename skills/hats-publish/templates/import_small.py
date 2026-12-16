@@ -140,7 +140,7 @@ def main(argv=None) -> int:
         lowest_order=int(p.get("lowest_order", 0)), highest_order=min(int(p.get("highest_order", 10)), 7),   # lsdb's in-memory partitioner is capped at order 7 here
         drop_empty_siblings=bool(p.get("drop_empty_siblings", True)),
         partition_rows=threshold, margin_threshold=default_margin,
-        catalog_name=cfg["names"]["catalog"],
+        catalog_name=cfg["names"]["catalog"], catalog_type=cfg["run"].get("catalog_type") or "object",
     )
     pixels = cat.get_healpix_pixels()
     orders = pd.Series([px.order for px in pixels]).value_counts().sort_index().to_dict()

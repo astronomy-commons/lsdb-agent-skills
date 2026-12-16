@@ -54,7 +54,7 @@ Phases in order. **Bold** steps stop and wait for the user. Each phase starts an
    `status.sh` can report it.
 2a. Tables without coordinates (`[source.positions_from]`): `attach_positions.py` looks the positions up by id in a
    reference HATS collection (its index table) and writes the source as Parquet with `ra`/`dec`; the import then reads
-   those files. ECSV-headed CSV with array columns (`[reader].ecsv_header = true`) is parsed into list columns on the way.
+   those files. After an interruption run it again: finished files are kept. ECSV-headed CSV with array columns (`[reader].ecsv_header = true`) is parsed into list columns on the way.
 2b. One table split into row-parallel FITS files (`[source.companions]`, e.g. a main file plus extra/photo-z/light-curve
    files with the same rows): the import reads them side by side with fitsio row ranges, checks the key columns chunk
    by chunk, and can add computed columns (`[reader].derive`, a function in the work directory) and pack list columns
@@ -96,8 +96,9 @@ Phases in order. **Bold** steps stop and wait for the user. Each phase starts an
    `verify_structure.py --spot-check` (hats-import's checks, HATS-note compliance, encoding sweep) →
    `run_verify.sh` (the value-level notebook against the source; checks end PASS, FAIL or SKIP with a reason) →
    the review checklist with the user.
-7. Document and archive. Add `catalog.toml`, the scripts used and the executed notebook to the data.lsdb.io
-   `imports/` directory with a row at the top of its README (part of the site pull request).
+7. **Archive?** Ask the user, for every import, whether to archive it in the data.lsdb.io `imports/` directory:
+   `catalog.toml`, the scripts used and the executed notebook, with a row at the top of its README, as part of the
+   site pull request. Do it only on a yes.
 8. Host (`reference/publishing.md`). As soon as phase 6 ends without a FAIL, publish on every target in
    `[hosting].targets` without waiting for the user (`[hosting].publish_when_verified`, default true; the interview
    records the choice): run `publish_web.sh --check` and `publish_mirror.sh --check`, then both with `--yes`, and
@@ -162,6 +163,7 @@ One line each; details and more in `reference/pitfalls.md`.
 
 - One Dask task per input file: split huge files, use indexed readers for thousands of small ones.
 - Rows without coordinates stop the mapping stage: trial-import first, filter and count them.
+- One row per detection, visit or epoch: set `[run].catalog_type = "source"`; the default is `object`.
 - FITS integer TNULL values (int64 max, 2147483647, 32767) are written as data unless `[reader].tnull_to_null = true`.
 - Gzipped CSV inputs need `compression="gzip"` (the reader gets an open handle); the import adds it for `.gz` files.
 - `expected_total_rows` must match or the pipeline stops after binning; it is a check, not a hint.

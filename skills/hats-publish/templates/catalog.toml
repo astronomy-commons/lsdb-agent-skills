@@ -11,6 +11,8 @@ build_root = ""                     # where the collection is built; relative = 
 route = "hats-import"               # (interview) "hats-import" | "small" | "reimport"  (small = import_small.py, lsdb.from_dataframe: < 1e6 rows and < 1 GB;
                                     # reimport = repartition [run].reimport_from with [partitioning]; [columns].sort is NOT applied (the source's _healpix_29 is reused);
                                     # the source's properties are kept unless restated in [properties])
+catalog_type = ""                   # (interview) "object" = one row per object; "source" = one row per detection, visit or epoch (object ids repeat);
+                                    # "" = "object", or on route "reimport" the type of the source catalog
 reimport_from = ""                  # route "reimport": existing HATS catalog or collection root whose partition files are the input
 reimport_of = ""                    # (interview, informational) path or URL of the HATS version being replaced; compare_versions.py --old takes it
 expect_differences = false          # (interview) true when this version FIXES reimport_of (wrong values, columns or types): compare_versions
@@ -34,7 +36,7 @@ key_columns = []                    # columns that must be identical in every fi
 catalog = ""                        # collection root (or catalog) that has an index on `id`; "" = the table has its own ra/dec
 id = ""                             # id column present in the source table and in the reference catalog
 ra = "ra"                           # reference columns copied into the source under [columns].ra / [columns].dec
-dec = "dec"                         # attach_positions.py writes <work_dir>/positions/*.parquet; the import then reads those
+dec = "dec"                         # attach_positions.py writes <work_dir>/positions/*.parquet (about the size of the input); the import then reads those
 carry = []                          # more reference columns copied with ra/dec under their own names, e.g. the per-row epoch of the position
 
 [reader]                            # options for hats-import's file readers (see reference/import.md)

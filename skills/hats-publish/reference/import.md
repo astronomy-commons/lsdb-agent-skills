@@ -60,6 +60,22 @@ positions are at the epochs of the reference catalog: when it has a column with 
 (`carry = ["<epoch column>"]`) and name it in `[columns].epoch`, and set `hats_coordinate_epoch` from that column,
 not from the release.
 
+`positions/` takes about as much disk as the input, in the work directory: put the work directory of a large table on
+a large disk. After an interruption run the same command again: finished files are kept, files whose input or settings
+changed are written again, and `--restart` writes all of them again. Until every file is written, `positions/INCOMPLETE`
+stops the import. Copy the `expected_files` and `expected_total_rows` it prints into `[source]`.
+
+## Values stored per file, and formats without a reader
+
+`[reader].derive` works on FITS only. When each Parquet file keeps values in its footer metadata (visit, filter,
+observation time), the import loses them: write a preparation step that reads each file with
+`pyarrow.parquet.read_table`, adds the values of `table.schema.metadata` as columns, and writes the rows of many
+small files together as larger Parquet files. Skip and count files with zero rows, and give every output the same schema.
+
+Fixed-width tables with a separate `ReadMe` (VizieR `.dat.gz`): convert them to Parquet first with
+`astropy.table.Table.read(path, readme="ReadMe", format="ascii.cds")`. Blank fields come back masked: write them as
+nulls.
+
 ## Array columns in ECSV-headed CSV
 
 ESA's bulk Gaia exports are CSV with an ECSV header; array columns are strings like `"[1.0,null,2.0]"` with the element
@@ -120,7 +136,11 @@ builds everything into one directory with `collection.properties` (`catalogs/col
 hats-import from the threshold: `_<N>arcs` below 60 arcsec, `_<N>arcmin` from 60 arcsec, `_<N>deg` from 3600 arcsec,
 `_<N>msec` below 1 arcsec (the number is truncated to an integer); exactly one margin is the default.
 Index tables are named `<catalog>_<column>`; they are flat Parquet tables, so only the codec and page-index writer
-settings apply to them.
+settings apply to them. The column may repeat values (a visit, an object id in a detection table).
+
+To add an index later, add the column to `[index].columns` and run `import_collection.py` again on the finished build:
+the catalog and the margins stay as they are and only the new index is built. Then run
+`write_ancillary.py --extensions-only` and `verify_structure.py`, and publish under a new `[hosting].version`.
 
 hats-import >= 0.12 writes `README.md`, `index.html`, `skymap.png` and `partition_info.png` for every table by
 default (`create_summary_md`, `create_summary_html`, `create_skymap_png`, `create_partition_info_png`).

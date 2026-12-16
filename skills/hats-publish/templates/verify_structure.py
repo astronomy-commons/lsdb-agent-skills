@@ -649,7 +649,8 @@ def check_sampled_values(table: Path, props: dict, cfg, sample: list[Path], res:
         if dup == 0:
             res.ok("sampled-duplicate-ids", target, msg)
         elif _table_type(props) == "object" and share > 0.001:
-            res.fail("sampled-duplicate-ids", target, msg + "; object catalog, limit 0.1%")
+            res.fail("sampled-duplicate-ids", target, msg + "; object catalog, limit 0.1% (rows that are detections, "
+                     "visits or epochs need [run].catalog_type = \"source\")")
         else:
             res.warn("sampled-duplicate-ids", target, msg + (" (source table: repeats may be legitimate)"
                                                              if _table_type(props) != "object" else ""))

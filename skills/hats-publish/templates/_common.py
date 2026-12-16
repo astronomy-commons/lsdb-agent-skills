@@ -84,6 +84,10 @@ class Config(dict):
         return rel
 
 
+CATALOG_TYPES = ("object", "source")   # [run].catalog_type: one row per object, or one row per detection/visit/epoch
+POSITIONS_INCOMPLETE = "INCOMPLETE"     # marker attach_positions.py keeps in positions/ until every file is written
+
+
 def load_config(path: str | Path = "catalog.toml") -> Config:
     path = Path(path)
     if not path.exists():
@@ -100,6 +104,8 @@ def load_config(path: str | Path = "catalog.toml") -> Config:
     for key in ("collection", "catalog"):
         if not cfg["names"].get(key):
             raise SystemExit(f"[names].{key} is required in {path}")
+    if cfg["run"].get("catalog_type", "") not in ("", *CATALOG_TYPES):
+        raise SystemExit(f"[run].catalog_type must be one of {CATALOG_TYPES} or empty: {cfg['run']['catalog_type']!r}")
     for key, value in [("names.collection", cfg["names"]["collection"]), ("names.catalog", cfg["names"]["catalog"]),
                        ("run.survey", cfg["run"]["survey"])]:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", str(value)):
@@ -551,6 +557,10 @@ def input_files(cfg: Config, *, reimport_partitions: bool = True) -> list[Path]:
         files = sorted(p for p in cfg.raw_dir.glob("*") if p.is_file() and not p.name.endswith(NON_DATA_SUFFIXES))
     if not files:
         raise SystemExit(f"no input files: set [source].files or download into {cfg.raw_dir}")
+    for folder in sorted({f.parent for f in files}):
+        if (folder / POSITIONS_INCOMPLETE).exists():
+            raise SystemExit(f"{folder} is incomplete: attach_positions.py did not finish. Run it again with the [source] "
+                             "settings it was started with (it keeps the finished files), then start this step")
     return files
 
 

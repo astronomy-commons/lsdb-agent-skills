@@ -539,11 +539,14 @@ else:
     # sampled runs keep, of every margin partition, the key and spatial index of all rows (membership test) and the
     # full rows of the sampled sources only (value tests). The rows are filtered partition by partition: all margin
     # rows of many partitions in one frame exceed the 2 GiB that one Arrow `string` array can hold.
-    _mparts = []; _mkeys = []; _mh29 = []
+    # The test that margin rows lie outside their own pixel runs on all rows here, so each partition is read once.
+    _mparts = []; _mkeys = []; _mh29 = []; n_inside = n_margin_rows = 0
     for _p in MARGIN_PIXELS:
         _part = margin_cat.get_partition(_p.order, _p.pixel).compute()
+        _h = _part.index.to_numpy(dtype=np.int64)
+        n_inside += int(((_h >> (2 * (HORDER - _p.order))) == _p.pixel).sum()); n_margin_rows += len(_h)
         if SAMPLE_PIXELS is not None:
-            _k = keys_of(_part); _mkeys.append(_k); _mh29.append(_part.index.to_numpy(dtype=np.int64))
+            _k = keys_of(_part); _mkeys.append(_k); _mh29.append(_h)
             _part = _part[(SRC_INDEX.get_indexer(_k) >= 0) if UNIQUE_ID else np.isin(_k, df[KEY].to_numpy())]
         _mparts.append(_part)
     if not _mparts:   # no margin rows in the partitions read: an empty frame with the margin's columns
@@ -601,13 +604,8 @@ else:
         record("6.margin_spatial_index_matches_position", np.array_equal(m_idx, mdf[HCOL].to_numpy(dtype=np.int64)), f"{len(mdf):,} rows")
     else:
         skip("6.margin_spatial_index_matches_position", "no margin rows to check")
-    inside = n_margin_rows = 0
-    for pix in MARGIN_PIXELS:
-        part = margin_cat.get_partition(pix.order, pix.pixel).compute().reset_index()
-        h29 = part[HCOL].to_numpy(dtype=np.int64)
-        inside += int(((h29 >> (2 * (HORDER - pix.order))) == pix.pixel).sum()); n_margin_rows += len(part)
     if n_margin_rows:
-        record("6.margin_rows_outside_own_pixel", inside == 0, f"{inside} of {n_margin_rows:,} margin rows fall inside their own pixel")
+        record("6.margin_rows_outside_own_pixel", n_inside == 0, f"{n_inside} of {n_margin_rows:,} margin rows fall inside their own pixel")
     else:
         skip("6.margin_rows_outside_own_pixel", "the margin partitions read hold no rows")
 
@@ -775,9 +773,10 @@ if moc is not None:
 else:
     record("7.all_source_positions_inside_moc", False, "catalog has no MOC")
 
-# cone-search test points: a source inside the densest and inside the sparsest non-empty skymap pixel
+# cone-search test points: a source row inside the densest and inside the sparsest skymap pixel among the pixels that
+# hold source rows (a sampled run seldom has a row in the extreme pixels of the whole catalog)
 pix8 = hp.radec2pix(order, ra, dec)
-nonzero = np.flatnonzero(skymap > 0)
+nonzero = np.unique(pix8)
 CONE_POINTS = []
 for which, target in (("densest", nonzero[np.argmax(skymap[nonzero])]), ("sparsest", nonzero[np.argmin(skymap[nonzero])])):
     rows = np.flatnonzero(pix8 == target)

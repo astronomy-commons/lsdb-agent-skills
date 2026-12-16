@@ -117,6 +117,30 @@ log in again: re-run the script (it resumes) from a session with the agent, or g
 on the data host. A script fed to a remote shell on stdin (`ssh host 'bash -s' < script`) must give its own ssh
 calls no stdin (`ssh -n`, or `< /dev/null`), or the first one reads the rest of the script; `publish_web.sh` does.
 
+### A copy that is already on the data host
+
+When the data host pulled the copy itself, or somebody copied it by hand, no special mode is needed. Put it at the
+destination that `publish_web.sh --check` prints, keep the modification times (`rsync -t`), and run
+`publish_web.sh --yes` on the build machine: rsync finds nothing to transfer, and the checksums, the property stamping,
+the link and the open test run as usual. The script needs the build and a login to the data host on one machine, and it
+refuses a build that is the destination itself.
+
+### A mirror on the filesystem of the build
+
+Hard links save the copy time and the space. Before `publish_mirror.sh`, with GNU `cp`:
+
+```bash
+cp -al <build_root>/<collection> <destination>      # the destination that publish_mirror.sh --check prints
+find <destination> -type f ! -path '*/dataset/Norder=*' \
+  -exec sh -c 'for f; do cp -p "$f" "$f.copy" && mv -f "$f.copy" "$f"; done' sh {} +
+publish_mirror.sh --check && publish_mirror.sh --yes
+```
+
+The `find` line is required. It turns everything except the data files into real copies: `publish_mirror.sh` edits
+`hats.properties` in place, and through a hard link that would change the build too. With shared data files the
+checksum step compares each file with itself, the free-space check still asks for a full copy, a group or mode change
+reaches the build, and the data files of the build must never be edited in place afterwards.
+
 ### Partner buckets
 
 For catalogs hosted by a partner (object storage at a data centre), hand over: the collection directory with its
@@ -155,6 +179,9 @@ page's id is kept. Every URL of the entry is then probed and reported as ok or n
 collection URL answers only after `publish_web.sh`). The commit message is the user's; the pull request is the
 user's; nothing is pushed by the skill.
 
+Several entries in one pull request: run the script once per entry with the same `--branch` (and `--worktree`) and
+commit after each one. It refuses a clone with uncommitted changes, including the files it staged for the entry before.
+
 Conventions seen across the existing entries:
 
 - `label` is `Group/Name`; the group is the survey family, the name the release and, when several hosts serve the
@@ -165,6 +192,8 @@ Conventions seen across the existing entries:
 - `other_urls` labels in use: Official release, Column descriptions, Research paper, How to cite, Community forum
   post, Jira ticket, pipeline links.
 - `notes`: `info` or `warning` banners with a title and HTML content, for example an outage or an acknowledgment.
+  When a new version replaces a public catalog, add an `info` note titled `Updated <date>` with what changed and, when
+  they differ, the row counts before and after.
 - `id` is permanent: lowercase letters, digits and underscores.
 
 Merging the pull request does not deploy the site: publishing a GitHub release of the repository does (repository
@@ -175,8 +204,9 @@ check it before announcing the page.
 ## The import archive
 
 The data.lsdb.io repository keeps the import notebooks and scripts of every catalog under `imports/`, with a row
-added **at the top** of `imports/README.md` for each import. Archive `catalog.toml`, the scripts used and the
-executed verification notebook there as part of the same pull request.
+added **at the top** of `imports/README.md`. Ask the user for every import whether to archive it (step 7 of
+`SKILL.md`); on a yes, add `catalog.toml`, the scripts used and the executed verification notebook in the same pull
+request.
 
 ## The registry
 

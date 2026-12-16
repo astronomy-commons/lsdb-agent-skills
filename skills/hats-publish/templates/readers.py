@@ -395,8 +395,29 @@ def ecsv_pandas_types(path) -> tuple[dict, dict]:
     return scalars, arrays
 
 
-def parse_array_strings(values, subtype: str) -> pa.ListArray:
-    """JSON-like array strings ("[1.5,null,2.0]", quoted booleans allowed) -> Arrow list<elem>; null cell -> null list."""
+# Arrow's `string` type holds 2 GiB per array, and utf8_lower fails already at about 1.4 GB of text: parse less per call
+ARRAY_TEXT_BYTES = 1 << 29
+
+
+def _text_pieces(values):
+    """`values` (string Array or ChunkedArray) in row order, in pieces of at most ARRAY_TEXT_BYTES of text; a longer
+    single row is a piece of its own."""
+    for chunk in values.chunks if isinstance(values, pa.ChunkedArray) else [values]:
+        if chunk.nbytes <= ARRAY_TEXT_BYTES:
+            yield chunk
+            continue
+        ends = np.cumsum(pc.fill_null(pc.binary_length(chunk), 0).to_numpy(zero_copy_only=False).astype(np.int64))
+        start = 0
+        while start < len(chunk):
+            done = int(ends[start - 1]) if start else 0
+            stop = max(start + 1, int(np.searchsorted(ends, done + ARRAY_TEXT_BYTES, side="right")))
+            yield chunk.slice(start, stop - start)
+            start = stop
+
+
+def parse_array_strings(values, subtype: str) -> pa.ListArray | pa.ChunkedArray:
+    """JSON-like array strings ("[1.5,null,2.0]", quoted booleans allowed) -> Arrow list<elem>; null cell -> null list.
+    The text is parsed in bounded pieces; more than one piece comes back as a ChunkedArray."""
     base = subtype.split("[")[0]
     if base not in ECSV_ELEMENT_TYPES:
         raise ValueError(f"unsupported ECSV array subtype {subtype!r}")
@@ -404,8 +425,11 @@ def parse_array_strings(values, subtype: str) -> pa.ListArray:
     if not isinstance(values, (pa.Array, pa.ChunkedArray)):
         # from_pandas: an empty CSV cell (NaN in pandas) is a null list, as on the import route
         values = pa.array(np.asarray(values, dtype=object), type=pa.string(), from_pandas=True)
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
+    pieces = [_parse_array_text(piece, elem) for piece in _text_pieces(values)] or [_parse_array_text(pa.array([], pa.string()), elem)]
+    return pieces[0] if len(pieces) == 1 else pa.chunked_array(pieces)
+
+
+def _parse_array_text(values: pa.Array, elem: pa.DataType) -> pa.ListArray:
     s = pc.cast(values, pa.string())
     inner = pc.utf8_trim(s, "[]")
     empty = pc.fill_null(pc.equal(inner, ""), True).to_numpy(zero_copy_only=False)

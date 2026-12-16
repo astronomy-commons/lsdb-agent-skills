@@ -159,6 +159,7 @@ def sort_columns(cfg) -> list[str]:
 def catalog_kwargs(cfg, files: list[str]) -> dict:
     p, c = cfg["partitioning"], cfg["columns"]
     kw = {
+        "catalog_type": cfg["run"].get("catalog_type") or "object",
         "input_file_list": files,
         "file_reader": file_reader(cfg, files),
         "ra_column": c["ra"],
@@ -283,7 +284,7 @@ def reimport_kwargs(cfg, cat, files: list[str]) -> dict:
     schema_path, source_schema = reimport_source_schema(cat)
     names = reimport_columns(cfg, cat, source_schema)
     kw = {
-        "catalog_type": cat.catalog_info.catalog_type,
+        "catalog_type": cfg["run"].get("catalog_type") or cat.catalog_info.catalog_type,
         "ra_column": cat.catalog_info.ra_column,
         "dec_column": cat.catalog_info.dec_column,
         "input_file_list": files,
@@ -399,7 +400,7 @@ def describe(args) -> dict:
     cat = args.get_catalog_args() if hasattr(args, "get_catalog_args") else args.catalog_args
     out = {"output": str(args.catalog_path), "catalog": {}}
     if cat is not None:
-        for k in ("ra_column", "dec_column", "sort_columns", "pixel_threshold", "byte_pixel_threshold", "highest_healpix_order",
+        for k in ("catalog_type", "ra_column", "dec_column", "sort_columns", "pixel_threshold", "byte_pixel_threshold", "highest_healpix_order",
                   "lowest_healpix_order", "constant_healpix_order", "drop_empty_siblings", "expected_total_rows", "use_schema_file"):
             out["catalog"][k] = getattr(cat, k, None)
         out["catalog"]["file_reader"] = type(cat.file_reader).__name__

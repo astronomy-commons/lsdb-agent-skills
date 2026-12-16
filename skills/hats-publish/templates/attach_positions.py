@@ -24,6 +24,14 @@ Steps:
        `[reader].drop_rows_without_coordinates` is true), and write one Parquet file per input file into
        <work_dir>/positions/ with the run's writer settings; append a `positions` entry to the run log.
 
+Disk: positions/ takes about as much space as the input, in the work directory.
+
+Restart: run the same command again. Each file is written under a temporary name and renamed when complete, and
+recorded in positions/done.jsonl; a later run keeps the recorded files and handles only the rest. A file is written
+again when its input changed (size or modification time), or when the settings that shape the output or the reference
+catalog did. `--restart` writes every file again. positions/INCOMPLETE exists until all files are written, and the
+import and the verification refuse to read the directory while it is there.
+
 Output names: the input's path relative to the common directory of all inputs, directory separators replaced by
 `__`, the file-type and compression suffixes removed, plus `.parquet` (`north/x.part1.csv.gz` ->
 `north__x.part1.parquet`). The step refuses to start when two inputs would get the same name. For the indexed
@@ -34,12 +42,16 @@ CPUs: --threads is capped at the CPUs left after pinning ([dask].max_cpus / HATS
 nodes.
 
 Usage:
-    attach_positions.py [--config catalog.toml] [--dry-run] [--threads N] [--idsearch-max N] [--no-pypi]
+    attach_positions.py [--config catalog.toml] [--dry-run] [--restart] [--threads N] [--idsearch-max N] [--no-pypi]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -51,7 +63,7 @@ import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    check_versions, input_files, load_config, pin_cpus, read_properties, runlog, parquet_write_kwargs,
+    POSITIONS_INCOMPLETE, check_versions, input_files, load_config, pin_cpus, read_properties, runlog, parquet_write_kwargs,
 )
 from import_collection import file_reader  # noqa: E402
 
@@ -74,8 +86,6 @@ def output_names(files: list[Path]) -> dict:
     """input -> output file name: path relative to the inputs' common directory, separators replaced by `__`, the
     file-type and compression suffixes stripped (`x.part1.csv.gz` -> `x.part1`), `.parquet` appended. Refuses names
     that collide."""
-    import os
-
     paths = [Path(f).resolve() for f in files]
     root = Path(os.path.commonpath([str(p.parent) for p in paths])) if paths else Path(".")
     names = {}
@@ -94,6 +104,43 @@ def output_names(files: list[Path]) -> dict:
         raise SystemExit(f"inputs would overwrite each other's output in positions/: {dict(list(clashes.items())[:5])}; "
                          "rename the inputs or list them so that their relative paths differ")
     return names
+
+
+def settings_key(cfg, pf: dict, ref_props: dict) -> str:
+    """Digest of everything except the input files that decides what an output file holds: the source format and
+    companions, the reader, column and writer settings (with the content of the files they name), and the reference."""
+    reader = {k: v for k, v in cfg["reader"].items() if k not in ("conform_schema", "chunksize")}   # no effect on the files
+    named = [reader.get("schema_file"), str(reader.get("derive") or "").rpartition(":")[0]]
+    contents = {n: hashlib.sha256(cfg.path(n).read_bytes()).hexdigest() for n in named if n and cfg.path(n).is_file()}
+    parts = {"format": cfg["source"].get("format"), "companions": cfg["source"].get("companions"), "positions_from": pf,
+             "reader": reader, "columns": {k: cfg["columns"].get(k) for k in ("ra", "dec", "drop", "rename")},
+             "writer": dict(cfg["writer"]), "files": contents,
+             "reference": {k: ref_props.get(k) for k in ("hats_creation_date", "hats_nrows", "hats_builder")}}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def input_state(f: Path) -> list:
+    """Path, size and modification time of an input: a changed input is processed again."""
+    st = Path(f).stat()
+    return [str(Path(f).resolve()), st.st_size, st.st_mtime_ns]
+
+
+def finished_outputs(out_dir: Path, key: str, out_names: dict) -> dict:
+    """input -> its record in done.jsonl, for the outputs that are complete and made from this input with these settings."""
+    log, records = out_dir / "done.jsonl", {}
+    for line in log.read_text().splitlines() if log.exists() else []:
+        try:
+            rec = json.loads(line)
+            records[rec["output"]] = rec
+        except (ValueError, KeyError, TypeError):   # empty, or being written when the run was killed
+            continue
+    done = {}
+    for f, name in out_names.items():
+        rec = records.get(name)
+        if rec and rec["key"] == key and rec["input"] == input_state(f) and (out_dir / name).exists() \
+                and (out_dir / name).stat().st_size == rec["bytes"]:
+            done[f] = rec
+    return done
 
 
 def _csv_ids_fast(path: Path, id_col: str) -> np.ndarray:
@@ -208,6 +255,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="catalog.toml")
     ap.add_argument("--dry-run", action="store_true", help="first input file only; report the match statistics, write nothing")
+    ap.add_argument("--restart", action="store_true", help="write every output file again, also the finished ones")
     ap.add_argument("--threads", type=int, default=8, help="threads over the input files (both passes) and over the reference partitions")
     ap.add_argument("--idsearch-max", type=int, default=100_000, help="use id_search below this many ids (each call re-reads the index table), a column-pruned partition scan above")
     ap.add_argument("--idsearch-chunk", type=int, default=50_000)
@@ -248,6 +296,28 @@ def main(argv=None) -> int:
     print(f"reference: {pf['catalog']} ({ref_props.get('hats_builder', '?')}, {int(ref_props.get('hats_nrows', 0)):,} rows); "
           f"{len(files)} input file(s); id column {id_col}")
 
+    key = settings_key(cfg, pf, ref_props)
+    done = {} if a.dry_run or a.restart else finished_outputs(out_dir, key, out_names)
+    n_files, files = len(files), [f for f in files if f not in done]
+    if done:
+        print(f"{len(done)} of {n_files} output files are finished and kept (--restart writes them again); {len(files)} to do")
+    rows_in = sum(r["rows_in"] for r in done.values())
+    rows_out = sum(r["rows_out"] for r in done.values())
+
+    def finish(n_ids: int, matched: int) -> int:   # ids and matches of the files written by this run
+        (out_dir / POSITIONS_INCOMPLETE).unlink(missing_ok=True)
+        print(f"{out_dir} holds {n_files} files: {rows_in:,} rows read, {rows_out:,} written")
+        runlog(cfg, "end", "positions", "positions attached", status="ok", reference=pf["catalog"],
+               reference_builder=ref_props.get("hats_builder"), ids=n_ids, matched=matched, rows_in=int(rows_in),
+               rows_out=int(rows_out), dropped=int(rows_in - rows_out), files=n_files, files_kept=len(done), versions=versions)
+        print("next: set in catalog.toml  [source].files = [\"positions/*.parquet\"],  [source].format = \"parquet\",  "
+              f"[source].expected_files = {n_files}  and  [source].expected_total_rows = {rows_out}  "
+              "(keep [reader].drop_rows_without_coordinates), then import_collection.py")
+        return 0
+
+    if not files:
+        return finish(0, 0)
+
     t0 = time.time()
     fast_csv = cfg["source"]["format"] == "csv" and not cfg["reader"].get("column_names") and not cfg["reader"].get("csv_kwargs", {}).get("sep")
     ids = collect_ids(make_reader, files, id_col, a.threads, fast_csv=fast_csv)
@@ -278,9 +348,11 @@ def main(argv=None) -> int:
                          "or fix the reference catalog")
     if not a.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
-    rows_in = rows_out = 0
+        (out_dir / POSITIONS_INCOMPLETE).touch()
+    lock = threading.Lock()
     t0 = time.time()
     def one_file(f):
+        state = input_state(f)   # before reading: an input replaced meanwhile is processed again next time
         if fast_csv and cfg["reader"].get("ecsv_header"):
             table = _csv_table_fast(Path(f), cfg)
         else:
@@ -309,20 +381,22 @@ def main(argv=None) -> int:
             print(f"dry run: {f.name}: {table.num_rows:,} rows, {missing:,} without a position; would write {out_dir / out_names[f]}")
             print("schema:", [f"{n}: {t}" for n, t in zip(joined.schema.names, joined.schema.types)][:12], "...")
         else:
-            pq.write_table(joined, out_dir / out_names[f], **parquet_write_kwargs(cfg, joined.schema))
+            final = out_dir / out_names[f]
+            partial = final.with_name(final.name + ".tmp")   # not matched by positions/*.parquet
+            pq.write_table(joined, partial, **parquet_write_kwargs(cfg, joined.schema))
+            os.replace(partial, final)
+            record = {"output": final.name, "key": key, "input": state, "bytes": final.stat().st_size,
+                      "rows_in": table.num_rows, "rows_out": joined.num_rows}
+            with lock, open(out_dir / "done.jsonl", "a") as log:
+                log.write("\n" + json.dumps(record))   # newline first: the last line may be half-written by a killed run
         return table.num_rows, joined.num_rows
     with ThreadPoolExecutor(max_workers=a.threads) as ex:
         for n_in, n_out in ex.map(one_file, files):
             rows_in += n_in; rows_out += n_out
     if a.dry_run:
         return 0
-    print(f"pass 2: {rows_in:,} rows read, {rows_out:,} written to {out_dir} ({len(files)} files) in {time.time() - t0:.0f}s")
-    runlog(cfg, "end", "positions", "positions attached", status="ok", reference=pf["catalog"],
-           reference_builder=ref_props.get("hats_builder"), ids=int(len(ids)), matched=int(matched), rows_in=int(rows_in),
-           rows_out=int(rows_out), dropped=int(rows_in - rows_out), versions=versions)
-    print("next: set in catalog.toml  [source].files = [\"positions/*.parquet\"]  and  [source].format = \"parquet\"  "
-          "(keep [reader].drop_rows_without_coordinates), then import_collection.py")
-    return 0
+    print(f"pass 2: {len(files)} files written in {time.time() - t0:.0f}s")
+    return finish(int(len(ids)), int(matched))
 
 
 if __name__ == "__main__":
